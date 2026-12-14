@@ -1,0 +1,740 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rtci-live — Low-Latency WebRTC Broadcast Studio</title>
+<style>
+  :root {
+    --bg: #0b0d12;
+    --panel: #131722;
+    --panel-2: #1b2131;
+    --border: #262f45;
+    --text: #e8edf7;
+    --muted: #8b96b0;
+    --accent: #7c5cff;
+    --accent-2: #22d3ee;
+    --live: #ef4444;
+    --ok: #10b981;
+    --warn: #f59e0b;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: var(--bg); color: var(--text);
+    font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  button, input, select {
+    font: inherit; color: var(--text);
+    background: var(--panel-2); border: 1px solid var(--border);
+    border-radius: 6px; padding: 6px 10px;
+  }
+  button { cursor: pointer; transition: background 0.15s, border-color 0.15s; }
+  button:hover { background: #242c42; border-color: #3a4768; }
+  button.primary { background: var(--accent); border-color: var(--accent); font-weight: 600; }
+  button.primary:hover { background: #6b49f0; }
+  button.danger { background: #7f1d1d; border-color: #991b1b; }
+  button.danger:hover { background: #991b1b; }
+  button.xs { padding: 2px 6px; font-size: 11px; }
+  .app {
+    display: grid;
+    grid-template-rows: 52px 1fr;
+    height: 100vh;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 16px; background: var(--panel); border-bottom: 1px solid var(--border);
+    gap: 12px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: 0.2px; }
+  .brand .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); }
+  .brand .dot.live { background: var(--live); box-shadow: 0 0 10px var(--live); }
+  .hud { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 3px 9px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--text);
+  }
+  .pill.live { background: rgba(239,68,68,0.18); border-color: var(--live); color: #fca5a5; }
+  .pill.p2p { background: rgba(16,185,129,0.14); border-color: var(--ok); color: #6ee7b7; }
+  .main {
+    display: grid;
+    grid-template-columns: 1fr 360px;
+    min-height: 0;
+  }
+  @media (max-width: 960px) {
+    .main { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
+  }
+  .stage-col {
+    display: flex; flex-direction: column; min-height: 0; overflow-y: auto;
+    padding: 14px; gap: 12px;
+  }
+  .player-wrap {
+    position: relative; background: #000; border-radius: 10px; overflow: hidden;
+    border: 1px solid var(--border); aspect-ratio: 16 / 9; max-height: 66vh;
+  }
+  .player-wrap video { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .player-overlay {
+    position: absolute; top: 10px; left: 10px; right: 10px;
+    display: flex; justify-content: space-between; pointer-events: none;
+  }
+  .reaction-stage {
+    position: absolute; right: 16px; bottom: 52px; width: 120px; height: 180px;
+    pointer-events: none; overflow: hidden;
+  }
+  .float-emote {
+    position: absolute; bottom: 0; font-size: 24px;
+    animation: rise 1.8s ease-out forwards;
+  }
+  @keyframes rise {
+    0% { transform: translateY(0) scale(0.8); opacity: 1; }
+    100% { transform: translateY(-165px) scale(1.25); opacity: 0; }
+  }
+  .controls-bar {
+    display: flex; align-items: center; justify-content: space-between;
+    flex-wrap: wrap; gap: 10px;
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 10px; padding: 10px 14px;
+  }
+  .stream-meta h2 { margin: 0; font-size: 16px; }
+  .stream-meta small { color: var(--muted); }
+  .reactions-bar { display: flex; align-items: center; gap: 6px; }
+  .studio-drawer {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 10px; padding: 14px; display: none; flex-direction: column; gap: 10px;
+  }
+  .studio-drawer.open { display: flex; }
+  .studio-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  @media (max-width: 720px) { .studio-grid { grid-template-columns: 1fr; } }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field label { font-size: 12px; color: var(--muted); }
+  .copy-row { display: flex; gap: 6px; }
+  .copy-row input { flex: 1; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px; }
+  #localPreview { width: 100%; max-height: 180px; background: #000; border-radius: 6px; border: 1px solid var(--border); }
+
+  .chat-col {
+    display: flex; flex-direction: column; min-height: 0;
+    background: var(--panel); border-left: 1px solid var(--border);
+  }
+  .chat-header {
+    padding: 10px 12px; border-bottom: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .chat-auth-row { display: flex; gap: 6px; }
+  .chat-auth-row input { min-width: 0; flex: 1; font-size: 12px; padding: 4px 8px; }
+  .mod-bar { display: none; flex-wrap: wrap; gap: 4px; padding-top: 4px; }
+  .mod-bar.visible { display: flex; }
+  .mode-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+  .chip {
+    font-size: 11px; padding: 2px 6px; border-radius: 4px;
+    background: rgba(124,92,255,0.18); border: 1px solid var(--accent); color: #c4b5fd;
+  }
+  .pinned-box {
+    display: none; padding: 8px 12px; background: rgba(124,92,255,0.12);
+    border-bottom: 1px solid var(--border); font-size: 12px;
+  }
+  .pinned-box.visible { display: block; }
+  .poll-box {
+    display: none; padding: 10px 12px; background: var(--panel-2);
+    border-bottom: 1px solid var(--border); font-size: 13px;
+  }
+  .poll-box.visible { display: block; }
+  .poll-opt {
+    display: flex; justify-content: space-between; align-items: center;
+    margin-top: 6px; padding: 6px 8px; border-radius: 6px;
+    background: var(--panel); border: 1px solid var(--border); cursor: pointer;
+    position: relative; overflow: hidden;
+  }
+  .poll-opt .fill {
+    position: absolute; left: 0; top: 0; bottom: 0;
+    background: rgba(124,92,255,0.28); pointer-events: none;
+  }
+  .poll-opt span { position: relative; z-index: 1; }
+  .chat-log {
+    flex: 1; overflow-y: auto; padding: 10px 12px;
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .msg {
+    padding: 5px 8px; border-radius: 6px; line-height: 1.4;
+    word-break: break-word; position: relative;
+  }
+  .msg:hover { background: rgba(255,255,255,0.03); }
+  .msg.highlighted { background: rgba(124,92,255,0.22); border-left: 3px solid var(--accent); }
+  .msg.system { color: var(--accent-2); font-size: 12px; background: rgba(34,211,238,0.08); }
+  .msg.error { color: #fca5a5; font-size: 12px; background: rgba(239,68,68,0.12); }
+  .badge {
+    display: inline-block; font-size: 10px; font-weight: 700; padding: 1px 5px;
+    border-radius: 4px; margin-right: 4px; vertical-align: middle; text-transform: uppercase;
+  }
+  .badge.owner { background: #ef4444; color: #fff; }
+  .badge.moderator { background: #10b981; color: #052e16; }
+  .badge.vip { background: #ec4899; color: #fff; }
+  .badge.subscriber { background: #7c5cff; color: #fff; }
+  .author { font-weight: 700; margin-right: 6px; }
+  .msg-actions {
+    display: none; gap: 4px; margin-top: 4px; flex-wrap: wrap;
+  }
+  .chat-col.is-staff .msg:hover .msg-actions { display: flex; }
+  .chat-input-bar {
+    padding: 10px 12px; border-top: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .chat-send-row { display: flex; gap: 6px; }
+  .chat-send-row input { flex: 1; min-width: 0; }
+  .points-row { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand">
+      <span id="liveDot" class="dot"></span>
+      <span>rtci-live</span>
+      <span id="livePill" class="pill">OFFLINE</span>
+    </div>
+    <div class="hud">
+      <span class="pill" id="viewersPill">0 viewers</span>
+      <span class="pill" id="latencyPill">RTT: -- ms</span>
+      <span class="pill" id="bitratePill">-- kbps</span>
+      <span class="pill p2p" id="offloadPill">P2P Offload: 0%</span>
+      <button id="toggleStudioBtn" class="primary">Go Live Studio</button>
+    </div>
+  </header>
+
+  <div class="main">
+    <div class="stage-col">
+      <div class="player-wrap">
+        <video id="remoteVideo" autoplay playsinline controls muted></video>
+        <div class="player-overlay">
+          <span class="pill" id="playerStatePill">Click Watch to connect WHEP</span>
+          <span class="pill" id="layerBadge">Layer: auto</span>
+        </div>
+        <div class="reaction-stage" id="reactionStage"></div>
+      </div>
+
+      <div class="controls-bar">
+        <div class="stream-meta">
+          <h2 id="streamTitle">rtci-live Broadcast</h2>
+          <small id="streamCategory">Technology • Powered by rtci 1.0 SFU + rtci-swarm</small>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <button id="watchBtn" class="primary">Watch (WHEP)</button>
+          <select id="layerSelect" title="Simulcast quality layer">
+            <option value="">Auto ABR</option>
+            <option value="f">High (f)</option>
+            <option value="h">Med (h)</option>
+            <option value="q">Low (q)</option>
+          </select>
+          <button id="clipBtn" title="Bookmark 30s clip">Clip</button>
+          <div class="reactions-bar">
+            <button class="xs react-btn" data-emote="🔥">🔥</button>
+            <button class="xs react-btn" data-emote="❤️">❤️</button>
+            <button class="xs react-btn" data-emote="🎉">🎉</button>
+            <button class="xs react-btn" data-emote="👏">👏</button>
+            <button class="xs react-btn" data-emote="🚀">🚀</button>
+          </div>
+        </div>
+      </div>
+
+      <section id="studioDrawer" class="studio-drawer">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <strong>Broadcaster Studio (Browser WHIP &amp; OBS Helper)</strong>
+          <span id="publishStatus" class="pill">Idle</span>
+        </div>
+        <div class="studio-grid">
+          <div style="display:flex;flex-direction:column;gap:8px;">
+            <div class="field">
+              <label>WHIP Ingest URL (OBS Studio -> Settings -> Stream -> Service: WHIP)</label>
+              <div class="copy-row">
+                <input id="obsWhipUrl" readonly>
+                <button id="copyWhipBtn">Copy</button>
+              </div>
+            </div>
+            <div class="field">
+              <label>Stream Key / Bearer Token</label>
+              <div class="copy-row">
+                <input id="streamKeyInput" value="dev-stream-key">
+                <button id="copyKeyBtn">Copy</button>
+              </div>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button id="publishCamBtn" class="primary">Go Live (Camera + Mic)</button>
+              <button id="publishScreenBtn">Share Screen</button>
+              <button id="stopPublishBtn" class="danger" disabled>Stop Broadcast</button>
+            </div>
+          </div>
+          <div>
+            <video id="localPreview" autoplay muted playsinline></video>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <aside class="chat-col" id="chatCol">
+      <div class="chat-header">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <strong>Authoritative Stream Chat</strong>
+          <span id="roleTag" class="pill">Viewer</span>
+        </div>
+        <div class="chat-auth-row">
+          <input id="displayNameInput" placeholder="Display name" value="Viewer">
+          <input id="adminTokenInput" type="password" placeholder="Admin token (optional)">
+          <button id="reconnectChatBtn" class="xs primary">Join</button>
+        </div>
+        <div class="mode-chips" id="modeChips"></div>
+        <div class="mod-bar" id="modBar">
+          <button class="xs" id="btnSlowMode">Slow 5s</button>
+          <button class="xs" id="btnAllowlist">Allowlist Only</button>
+          <button class="xs" id="btnSubOnly">Sub Only</button>
+          <button class="xs" id="btnEmoteOnly">Emote Only</button>
+          <button class="xs" id="btnCreatePoll">+ Poll</button>
+          <button class="xs danger" id="btnClearChat">Clear</button>
+        </div>
+      </div>
+
+      <div class="pinned-box" id="pinnedBox"></div>
+      <div class="poll-box" id="pollBox"></div>
+      <div class="chat-log" id="chatLog"></div>
+
+      <div class="chat-input-bar">
+        <div class="points-row">
+          <span id="pointsLabel">Channel Points: 0</span>
+          <span id="chatConnState">Connecting...</span>
+        </div>
+        <form id="chatForm" class="chat-send-row">
+          <input id="chatInput" placeholder="Send a message (server-moderated)..." autocomplete="off">
+          <button type="submit" class="primary">Send</button>
+        </form>
+      </div>
+    </aside>
+  </div>
+</div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  let channelInfo = { channel: "live", whip_path: "/whip/dev-stream-key", whep_path: "/whep/live", ws_chat_path: "/ws/chat/live" };
+  let ws = null;
+  let myRole = "viewer";
+  let currentModes = {};
+  let activePoll = null;
+  let whepPc = null;
+  let whepSessionUrl = null;
+  let whepSessionId = null;
+  let whipPc = null;
+  let whipSessionUrl = null;
+  let localStream = null;
+  let lastBytesReceived = 0;
+  let lastStatsTs = 0;
+
+  async function init() {
+    try {
+      const r = await fetch("/api/channel");
+      if (r.ok) {
+        channelInfo = await r.json();
+        updateObsUrl();
+        if (channelInfo.snapshot && channelInfo.snapshot.metadata) {
+          applyMetadata(channelInfo.snapshot.metadata);
+        }
+      }
+    } catch (e) {
+      console.error("channel info failed", e);
+    }
+    $("displayNameInput").value = "Viewer-" + Math.floor(100 + Math.random() * 900);
+    connectChat();
+    setInterval(pollMetrics, 1500);
+    setInterval(pollWhepStats, 1500);
+  }
+
+  function updateObsUrl() {
+    const key = $("streamKeyInput").value.trim() || "dev-stream-key";
+    $("obsWhipUrl").value = `${location.origin}/whip/${key}`;
+  }
+  $("streamKeyInput").addEventListener("input", updateObsUrl);
+  $("copyWhipBtn").onclick = () => navigator.clipboard?.writeText($("obsWhipUrl").value);
+  $("copyKeyBtn").onclick = () => navigator.clipboard?.writeText($("streamKeyInput").value);
+  $("toggleStudioBtn").onclick = () => $("studioDrawer").classList.toggle("open");
+
+  function applyMetadata(meta) {
+    $("streamTitle").textContent = meta.title;
+    $("streamCategory").textContent = `${meta.category} • Channel /${meta.channel} • rtci 1.0 SFU + rtci-swarm`;
+    $("viewersPill").textContent = `${meta.viewer_count} viewer${meta.viewer_count === 1 ? "" : "s"}`;
+    $("liveDot").classList.toggle("live", !!meta.is_live);
+    $("livePill").classList.toggle("live", !!meta.is_live);
+    $("livePill").textContent = meta.is_live ? "LIVE" : "OFFLINE";
+  }
+
+  function applyModes(modes) {
+    currentModes = modes || {};
+    const chips = [];
+    if (modes.slow_mode_secs > 0) chips.push(`Slow ${modes.slow_mode_secs}s`);
+    if (modes.allowlist_only) chips.push("Allowlist Speakers Only");
+    if (modes.subscribers_only) chips.push("Subscribers Only");
+    if (modes.emote_only) chips.push("Emote Only");
+    if (modes.shield_mode) chips.push("Shield Mode");
+    $("modeChips").innerHTML = chips.map(c => `<span class="chip">${escapeHtml(c)}</span>`).join("");
+  }
+
+  function setRole(role) {
+    myRole = role || "viewer";
+    $("roleTag").textContent = myRole.toUpperCase();
+    const staff = myRole === "owner" || myRole === "moderator";
+    $("chatCol").classList.toggle("is-staff", staff);
+    $("modBar").classList.toggle("visible", staff);
+  }
+
+  function connectChat() {
+    if (ws) { ws.close(); ws = null; }
+    const name = encodeURIComponent($("displayNameInput").value.trim() || "Viewer");
+    const uid = encodeURIComponent($("displayNameInput").value.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "") || "viewer");
+    const token = $("adminTokenInput").value.trim();
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const qs = `user_id=${uid}&display_name=${name}` + (token ? `&token=${encodeURIComponent(token)}` : "");
+    ws = new WebSocket(`${proto}//${location.host}${channelInfo.ws_chat_path}?${qs}`);
+    $("chatConnState").textContent = "Connecting...";
+    ws.onopen = () => { $("chatConnState").textContent = "Connected (Authoritative)"; };
+    ws.onclose = () => { $("chatConnState").textContent = "Disconnected"; };
+    ws.onmessage = (ev) => {
+      try { handleServerEvent(JSON.parse(ev.data)); } catch (e) { console.error(e); }
+    };
+  }
+  $("reconnectChatBtn").onclick = connectChat;
+
+  function sendWs(obj) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(obj));
+    }
+  }
+
+  function handleServerEvent(ev) {
+    switch (ev.type) {
+      case "room_snapshot":
+        applyMetadata(ev.metadata);
+        applyModes(ev.modes);
+        setRole(ev.your_role);
+        $("pointsLabel").textContent = `Channel Points: ${ev.your_points}`;
+        renderPinned(ev.pinned_message);
+        renderPoll(ev.active_poll);
+        $("chatLog").innerHTML = "";
+        for (const m of ev.recent_messages || []) appendChatMessage(m);
+        break;
+      case "chat_message":
+        appendChatMessage(ev);
+        break;
+      case "message_deleted": {
+        const el = document.querySelector(`[data-msg-id="${ev.message_id}"]`);
+        if (el) el.innerHTML = `<em style="color:var(--muted)">[message deleted by moderator]</em>`;
+        break;
+      }
+      case "chat_cleared":
+        $("chatLog").innerHTML = "";
+        appendSystem(`Chat was cleared by ${ev.by}.`);
+        break;
+      case "message_pinned":
+        renderPinned(ev.message);
+        break;
+      case "modes_updated":
+        applyModes(ev.modes);
+        appendSystem(`Room modes updated by ${ev.by}.`);
+        break;
+      case "user_timed_out":
+        appendSystem(`${ev.user_id} was timed out for ${ev.duration_secs}s by ${ev.by}.`);
+        break;
+      case "user_banned":
+        appendSystem(`${ev.user_id} was banned by ${ev.by}.`);
+        break;
+      case "speak_permission_updated":
+        appendSystem(`${ev.user_id} speak permission: ${ev.allowed ? "GRANTED" : "REVOKED"} by ${ev.by}.`);
+        break;
+      case "poll_updated":
+        renderPoll(ev);
+        break;
+      case "reaction_burst":
+        for (const [emote, count] of Object.entries(ev.counts || {})) {
+          for (let i = 0; i < Math.min(count, 6); i++) spawnFloatingEmote(emote);
+        }
+        break;
+      case "points_updated":
+        $("pointsLabel").textContent = `Channel Points: ${ev.balance}`;
+        break;
+      case "clip_created":
+        appendSystem(`Clip "${ev.title}" (${ev.duration_secs}s) bookmarked by ${ev.created_by}!`);
+        break;
+      case "announcement":
+        appendSystem(`ANNOUNCEMENT (${ev.by}): ${ev.text}`);
+        break;
+      case "stream_metadata_updated":
+        applyMetadata(ev);
+        break;
+      case "rejected":
+        appendError(`Rejected (${ev.code}): ${ev.reason}` + (ev.retry_after_ms ? ` — retry in ${Math.ceil(ev.retry_after_ms/1000)}s` : ""));
+        break;
+    }
+  }
+
+  function renderPinned(msg) {
+    const box = $("pinnedBox");
+    if (!msg) { box.classList.remove("visible"); box.innerHTML = ""; return; }
+    box.classList.add("visible");
+    box.innerHTML = `<strong>Pinned (${escapeHtml(msg.display_name)}):</strong> ${escapeHtml(msg.text)}`;
+  }
+
+  function renderPoll(poll) {
+    activePoll = poll;
+    const box = $("pollBox");
+    if (!poll) { box.classList.remove("visible"); box.innerHTML = ""; return; }
+    box.classList.add("visible");
+    const total = poll.options.reduce((s, o) => s + o.votes, 0);
+    const closed = poll.status === "closed";
+    let html = `<div style="display:flex;justify-content:space-between;align-items:center;">
+      <strong>Poll${closed ? " (Closed)" : ""}: ${escapeHtml(poll.question)}</strong>
+      ${(!closed && (myRole === "owner" || myRole === "moderator")) ? `<button class="xs" id="closePollBtn">End</button>` : ""}
+    </div>`;
+    poll.options.forEach((opt, idx) => {
+      const pct = total > 0 ? Math.round((opt.votes / total) * 100) : 0;
+      html += `<div class="poll-opt" data-opt="${idx}">
+        <div class="fill" style="width:${pct}%"></div>
+        <span>${escapeHtml(opt.label)}</span>
+        <span>${opt.votes} (${pct}%)</span>
+      </div>`;
+    });
+    box.innerHTML = html;
+    box.querySelectorAll(".poll-opt").forEach(el => {
+      el.onclick = () => !closed && sendWs({ type: "vote_poll", poll_id: poll.id, option_index: Number(el.dataset.opt) });
+    });
+    const closeBtn = $("closePollBtn");
+    if (closeBtn) closeBtn.onclick = () => sendWs({ type: "close_poll", poll_id: poll.id });
+  }
+
+  function appendChatMessage(m) {
+    const log = $("chatLog");
+    const div = document.createElement("div");
+    div.className = "msg" + (m.highlighted ? " highlighted" : "");
+    div.dataset.msgId = m.id;
+    const badgeHtml = m.role && m.role !== "viewer" && m.role !== "guest"
+      ? `<span class="badge ${escapeHtml(m.role)}">${escapeHtml(m.role)}</span>` : "";
+    div.innerHTML = `${badgeHtml}<span class="author">${escapeHtml(m.display_name)}</span><span>${escapeHtml(m.text)}</span>
+      <div class="msg-actions">
+        <button class="xs" data-act="timeout">Timeout 60s</button>
+        <button class="xs danger" data-act="ban">Ban</button>
+        <button class="xs" data-act="delete">Delete</button>
+        <button class="xs" data-act="pin">Pin</button>
+        <button class="xs" data-act="allow">Allow Speak</button>
+      </div>`;
+    div.querySelectorAll(".msg-actions button").forEach(btn => {
+      btn.onclick = () => {
+        const act = btn.dataset.act;
+        if (act === "timeout") sendMod({ action: "timeout", target: m.user_id, duration_secs: 60, reason: "Quick timeout" });
+        if (act === "ban") sendMod({ action: "ban", target: m.user_id, reason: "Banned by moderator" });
+        if (act === "delete") sendMod({ action: "delete_message", message_id: m.id });
+        if (act === "pin") sendMod({ action: "pin_message", message_id: m.id });
+        if (act === "allow") sendMod({ action: "grant_speak", target: m.user_id });
+      };
+    });
+    log.appendChild(div);
+    log.scrollTop = log.scrollHeight;
+  }
+
+  function appendSystem(text) {
+    const div = document.createElement("div");
+    div.className = "msg system";
+    div.textContent = text;
+    $("chatLog").appendChild(div);
+    $("chatLog").scrollTop = $("chatLog").scrollHeight;
+  }
+
+  function appendError(text) {
+    const div = document.createElement("div");
+    div.className = "msg error";
+    div.textContent = text;
+    $("chatLog").appendChild(div);
+    $("chatLog").scrollTop = $("chatLog").scrollHeight;
+  }
+
+  function sendMod(actionObj) {
+    sendWs({ type: "mod_command", ...actionObj });
+  }
+
+  $("chatForm").onsubmit = (e) => {
+    e.preventDefault();
+    const text = $("chatInput").value.trim();
+    if (!text) return;
+    sendWs({ type: "send_chat", text });
+    $("chatInput").value = "";
+  };
+
+  // Mod quick toolbar
+  $("btnSlowMode").onclick = () => sendMod({ action: "set_slow_mode", interval_secs: currentModes.slow_mode_secs > 0 ? 0 : 5 });
+  $("btnAllowlist").onclick = () => sendMod({ action: "set_allowlist_only", enabled: !currentModes.allowlist_only });
+  $("btnSubOnly").onclick = () => sendMod({ action: "set_subscribers_only", enabled: !currentModes.subscribers_only });
+  $("btnEmoteOnly").onclick = () => sendMod({ action: "set_emote_only", enabled: !currentModes.emote_only });
+  $("btnClearChat").onclick = () => sendMod({ action: "clear_chat" });
+  $("btnCreatePoll").onclick = () => {
+    const q = prompt("Poll question:", "How is the stream latency?");
+    if (!q) return;
+    sendWs({ type: "create_poll", question: q, options: ["Sub-second!", "Smooth", "Need more bitrate"], duration_secs: 120 });
+  };
+
+  // Reactions & Clips
+  document.querySelectorAll(".react-btn").forEach(b => {
+    b.onclick = () => sendWs({ type: "react", emote: b.dataset.emote });
+  });
+  $("clipBtn").onclick = () => {
+    const pts = Math.round(($("remoteVideo").currentTime || 0) * 1000);
+    sendWs({ type: "create_clip", title: "Live Highlight", stream_pts_ms: pts, duration_secs: 30 });
+  };
+
+  function spawnFloatingEmote(emote) {
+    const span = document.createElement("span");
+    span.className = "float-emote";
+    span.textContent = emote;
+    span.style.left = (10 + Math.random() * 80) + "px";
+    $("reactionStage").appendChild(span);
+    setTimeout(() => span.remove(), 1850);
+  }
+
+  // RFC 9725 WHIP / WHEP helper
+  async function exchangeSdp(pc, url, bearerToken) {
+    await pc.setLocalDescription(await pc.createOffer());
+    await new Promise(done => {
+      if (pc.iceGatheringState === "complete") return done();
+      pc.onicegatheringstatechange = () => pc.iceGatheringState === "complete" && done();
+      setTimeout(done, 1500);
+    });
+    const headers = { "Content-Type": "application/sdp" };
+    if (bearerToken) headers["Authorization"] = `Bearer ${bearerToken}`;
+    for (let attempt = 0; attempt < 30; attempt++) {
+      const r = await fetch(url, { method: "POST", headers, body: pc.localDescription.sdp });
+      if (r.status === 409 && !bearerToken) {
+        $("playerStatePill").textContent = "Waiting for streamer to go live...";
+        await new Promise(t => setTimeout(t, 1000 * (Number(r.headers.get("Retry-After")) || 1)));
+        continue;
+      }
+      if (r.status !== 201) throw new Error(`${url} failed: HTTP ${r.status} ${await r.text()}`);
+      await pc.setRemoteDescription({ type: "answer", sdp: await r.text() });
+      return new URL(r.headers.get("Location"), location.href).toString();
+    }
+    throw new Error("Timed out waiting for stream");
+  }
+
+  // WHEP Playback
+  $("watchBtn").onclick = async () => {
+    try {
+      if (whepPc) { whepPc.close(); whepPc = null; }
+      if (whepSessionUrl) { fetch(whepSessionUrl, { method: "DELETE" }).catch(() => {}); whepSessionUrl = null; }
+      $("playerStatePill").textContent = "Connecting WHEP...";
+      whepPc = new RTCPeerConnection();
+      whepPc.addTransceiver("video", { direction: "recvonly" });
+      whepPc.addTransceiver("audio", { direction: "recvonly" });
+      const media = new MediaStream();
+      whepPc.ontrack = (e) => { media.addTrack(e.track); $("remoteVideo").srcObject = media; };
+      whepPc.onconnectionstatechange = () => {
+        $("playerStatePill").textContent = `WHEP: ${whepPc.connectionState}`;
+      };
+      whepSessionUrl = await exchangeSdp(whepPc, channelInfo.whep_path, null);
+      whepSessionId = whepSessionUrl.split("/").pop();
+      $("playerStatePill").textContent = `Connected (${whepSessionId})`;
+    } catch (e) {
+      $("playerStatePill").textContent = "WHEP error: " + e.message;
+    }
+  };
+
+  $("layerSelect").onchange = () => {
+    const rid = $("layerSelect").value;
+    $("layerBadge").textContent = `Layer: ${rid || "auto"}`;
+    if (whepSessionId) {
+      fetch(`/api/whep/${whepSessionId}/layer?rid=${encodeURIComponent(rid)}`, { method: "POST" });
+    }
+  };
+
+  // Browser WHIP Publish
+  async function startPublish(screen) {
+    try {
+      const key = $("streamKeyInput").value.trim() || "dev-stream-key";
+      localStream = screen
+        ? await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true })
+        : await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720 }, audio: true });
+      $("localPreview").srcObject = localStream;
+      whipPc = new RTCPeerConnection();
+      for (const track of localStream.getAudioTracks()) {
+        whipPc.addTransceiver(track, { direction: "sendonly" });
+      }
+      for (const track of localStream.getVideoTracks()) {
+        whipPc.addTransceiver(track, {
+          direction: "sendonly",
+          sendEncodings: [
+            { rid: "q", scaleResolutionDownBy: 4, maxBitrate: 150000 },
+            { rid: "h", scaleResolutionDownBy: 2, maxBitrate: 500000 },
+            { rid: "f", maxBitrate: 1500000 }
+          ]
+        });
+      }
+      $("publishStatus").textContent = "Publishing...";
+      whipSessionUrl = await exchangeSdp(whipPc, `/whip/${encodeURIComponent(key)}`, key);
+      $("publishStatus").textContent = "LIVE (WHIP)";
+      $("publishStatus").classList.add("live");
+      $("stopPublishBtn").disabled = false;
+    } catch (e) {
+      $("publishStatus").textContent = "Error: " + e.message;
+    }
+  }
+
+  $("publishCamBtn").onclick = () => startPublish(false);
+  $("publishScreenBtn").onclick = () => startPublish(true);
+  $("stopPublishBtn").onclick = async () => {
+    const key = $("streamKeyInput").value.trim() || "dev-stream-key";
+    if (whipSessionUrl) {
+      await fetch(whipSessionUrl, { method: "DELETE", headers: { Authorization: `Bearer ${key}` } }).catch(() => {});
+      whipSessionUrl = null;
+    }
+    if (whipPc) { whipPc.close(); whipPc = null; }
+    if (localStream) { localStream.getTracks().forEach(t => t.stop()); localStream = null; }
+    $("localPreview").srcObject = null;
+    $("publishStatus").textContent = "Idle";
+    $("publishStatus").classList.remove("live");
+    $("stopPublishBtn").disabled = true;
+  };
+
+  async function pollMetrics() {
+    try {
+      const r = await fetch("/api/metrics");
+      if (!r.ok) return;
+      const m = await r.json();
+      $("viewersPill").textContent = `${m.viewer_count} viewer${m.viewer_count === 1 ? "" : "s"}`;
+      $("offloadPill").textContent = `P2P Offload: ${Math.round((m.p2p_offload_ratio || 0) * 100)}%`;
+      $("liveDot").classList.toggle("live", !!m.is_live);
+      $("livePill").classList.toggle("live", !!m.is_live);
+      $("livePill").textContent = m.is_live ? "LIVE" : "OFFLINE";
+    } catch {}
+  }
+
+  async function pollWhepStats() {
+    if (!whepPc || whepPc.connectionState !== "connected") return;
+    try {
+      const stats = await whepPc.getStats();
+      stats.forEach(rep => {
+        if (rep.type === "candidate-pair" && rep.nominated && typeof rep.currentRoundTripTime === "number") {
+          $("latencyPill").textContent = `RTT: ${Math.round(rep.currentRoundTripTime * 1000)} ms`;
+        }
+        if (rep.type === "inbound-rtp" && rep.kind === "video") {
+          const now = rep.timestamp;
+          if (lastStatsTs > 0 && now > lastStatsTs) {
+            const kbps = Math.round(((rep.bytesReceived - lastBytesReceived) * 8) / (now - lastStatsTs));
+            $("bitratePill").textContent = `${Math.max(0, kbps)} kbps`;
+          }
+          lastBytesReceived = rep.bytesReceived;
+          lastStatsTs = now;
+        }
+      });
+    } catch {}
+  }
+
+  function escapeHtml(s) {
+    return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+  }
+
+  init();
+})();
+</script>
+</body>
+</html>

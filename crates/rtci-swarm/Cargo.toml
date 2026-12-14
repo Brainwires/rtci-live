@@ -1,0 +1,19 @@
+[package]
+name = "rtci-swarm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Sans-I/O P2P-assisted WebRTC CDN overlay: Ed25519-signed media chunks, GOP ring buffer, bounded-degree swarm tracker, and DataChannel push/pull session engine"
+keywords = ["webrtc", "p2p", "cdn", "streaming", "sans-io"]
+categories = ["network-programming", "multimedia::video"]
+readme = "README.md"
+
+[dependencies]
+ed25519-dalek.workspace = true
+rand.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true

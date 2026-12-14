@@ -1,0 +1,17 @@
+[package]
+name = "rtci-live-chat"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure sans-I/O streamer-server-authoritative chat, moderation, and Twitch-inspired interactive state machine for rtci-live"
+keywords = ["webrtc", "chat", "moderation", "streaming", "sans-io"]
+categories = ["network-programming"]
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

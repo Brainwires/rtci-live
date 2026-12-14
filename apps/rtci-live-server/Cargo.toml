@@ -1,0 +1,30 @@
+[package]
+name = "rtci-live-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Single-binary low-latency live broadcast server on rtci 1.0 (WHIP ingest, WHEP/rtci-sfu playback, authoritative chat & moderation, P2P swarm tracker, embedded studio UI)"
+
+[dependencies]
+axum.workspace = true
+bytes.workspace = true
+clap.workspace = true
+env_logger.workspace = true
+futures-util.workspace = true
+http.workspace = true
+log.workspace = true
+rtci.workspace = true
+rtci-live-chat.workspace = true
+rtci-sfu.workspace = true
+rtci-stream-driver.workspace = true
+rtci-swarm.workspace = true
+rtci-whip.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
