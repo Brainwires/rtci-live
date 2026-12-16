@@ -6,7 +6,7 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Single-binary low-latency live broadcast server on rtci 1.0 (WHIP ingest, WHEP/rtci-sfu playback, authoritative chat & moderation, P2P swarm tracker, embedded studio UI)"
+description = "Single-binary low-latency live broadcast server on rtci 1.1 (WHIP ingest, WHEP/rtci-sfu playback, authoritative chat & moderation, P2P swarm tracker, embedded studio UI)"
 
 [dependencies]
 axum.workspace = true
@@ -27,4 +27,8 @@ serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tokio-tungstenite = "0.29"
 tower = { version = "0.5", features = ["util"] }

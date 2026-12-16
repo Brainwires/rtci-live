@@ -8,7 +8,7 @@ use rtci_live_server::{AppState, ServerConfig, build_router};
 #[derive(Parser, Debug)]
 #[command(
     name = "rtci-live-server",
-    about = "Sub-second WebRTC live broadcast server on rtci 1.0 (WHIP ingest, WHEP/SFU playback, P2P swarm tracker, authoritative moderated chat)"
+    about = "Sub-second WebRTC live broadcast server on rtci 1.1 (WHIP ingest, WHEP/SFU playback, P2P swarm tracker, authoritative moderated chat)"
 )]
 struct Cli {
     /// HTTP & WebSocket listen address.
@@ -84,6 +84,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     log::info!(
         "  Swarm API   : http://{bound_http}/api/streams/{}/swarm",
+        config.channel
+    );
+    log::info!(
+        "  Swarm WS    : ws://{bound_http}/ws/swarm/{}",
         config.channel
     );
     log::info!(

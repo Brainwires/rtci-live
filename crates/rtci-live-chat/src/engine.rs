@@ -1847,7 +1847,7 @@ mod tests {
             "viewer1",
             ClientMsg::RedeemReward {
                 reward_id: "highlight".into(),
-                note: Some("Shoutout to rtci 1.0!".into()),
+                note: Some("Shoutout to rtci 1.1!".into()),
             },
             7_000,
         );
