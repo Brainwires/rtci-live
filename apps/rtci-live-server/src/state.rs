@@ -9,7 +9,7 @@ use rtci_live_chat::{ChatEngine, ClientMsg, Role, ServerEvent};
 use rtci_sfu::driver::SfuDriver;
 use rtci_sfu::sfu::{Sfu, SfuConfig};
 use rtci_stream_driver::runtime::{AsyncUdpSocket, Runtime, TokioRuntime};
-use rtci_swarm::{OriginSigner, StreamId, SwarmTracker, TrackerConfig};
+use rtci_swarm::{MediaKind, OriginSigner, StreamId, SwarmTracker, TrackerConfig};
 use rtci_whip::Protocol;
 use rtci_whip::link::IceServer;
 use rtci_whip::server::Endpoint;
@@ -17,6 +17,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::broadcast;
 
 use crate::dc_hub::DataChannelHub;
+use crate::swarm_hub::{SwarmHub, hex_encode};
 
 /// Runtime configuration for `rtci-live-server`.
 #[derive(Debug, Clone)]
@@ -71,6 +72,7 @@ pub struct AppState {
     pub chat: Arc<Mutex<ChatEngine>>,
     pub chat_tx: broadcast::Sender<String>,
     pub swarm: Arc<Mutex<SwarmTracker>>,
+    pub swarm_hub: Arc<Mutex<SwarmHub>>,
     pub origin_signer: Arc<OriginSigner>,
     pub dc_hub: Arc<Mutex<DataChannelHub>>,
     pub active_ws_viewers: Arc<AtomicU64>,
@@ -154,6 +156,7 @@ impl AppState {
             chat: Arc::new(Mutex::new(chat)),
             chat_tx,
             swarm: Arc::new(Mutex::new(swarm)),
+            swarm_hub: Arc::new(Mutex::new(SwarmHub::new())),
             origin_signer: Arc::new(OriginSigner::generate()),
             dc_hub: Arc::new(Mutex::new(DataChannelHub::new(dc_udp_addr))),
             active_ws_viewers: Arc::new(AtomicU64::new(0)),
@@ -163,6 +166,35 @@ impl AppState {
         };
 
         Ok((state, driver, dc_socket))
+    }
+
+    /// Returns the hex-encoded 32-byte Ed25519 origin public key.
+    pub fn origin_public_key_hex(&self) -> String {
+        hex_encode(&self.origin_signer.public_key_bytes())
+    }
+
+    /// Broadcasts fresh [`rtci_swarm::SwarmAssignment`] snapshots to all connected `/ws/swarm` peers.
+    pub fn broadcast_swarm_assignments(&self) {
+        let pk_hex = self.origin_public_key_hex();
+        let swarm = lock_unpoison(&self.swarm);
+        let hub = lock_unpoison(&self.swarm_hub);
+        hub.broadcast_assignments(&swarm, self.stream_id, &pk_hex);
+    }
+
+    /// Produces a signed origin chunk, stores it in the origin fallback ring buffer, and pushes
+    /// the encoded `SwarmControl::Chunk` binary frame exclusively to Tier-0 `Seed` peers.
+    pub fn emit_and_seed_origin_chunk(
+        &self,
+        payload: Vec<u8>,
+        kind: MediaKind,
+    ) -> Result<(rtci_swarm::Chunk, usize, Vec<String>), rtci_swarm::SwarmError> {
+        let seed_peers = lock_unpoison(&self.swarm).seed_peer_ids(self.stream_id);
+        let mut hub = lock_unpoison(&self.swarm_hub);
+        let (chunk, wire) =
+            hub.emit_origin_chunk(&self.origin_signer, self.stream_id, payload, kind)?;
+        let delivered = hub.push_chunk_to_seeds(&seed_peers, &wire);
+        let seed_names = seed_peers.into_iter().map(|p| p.0).collect();
+        Ok((chunk, delivered, seed_names))
     }
 
     /// Broadcasts a [`ServerEvent`] to all WebSocket and WebRTC DataChannel clients.
@@ -301,9 +333,25 @@ impl AppState {
                     bg_state.broadcast_event(&ev);
                 }
 
+                // While a WHIP publisher is live and swarm peers are connected, periodically
+                // emit signed origin chunks to Tier-0 Seed peers so browsers exchange real
+                // verified media chunks over P2P RTCDataChannel("swarm").
+                if counter.is_multiple_of(2) {
+                    let is_live = lock_unpoison(&bg_state.sfu).publisher().is_some();
+                    let has_swarm_ws =
+                        lock_unpoison(&bg_state.swarm_hub).connected_peer_count() > 0;
+                    if is_live && has_swarm_ws {
+                        let payload = format!("rtci-live-origin-chunk-ts-{now_ms}").into_bytes();
+                        let _ = bg_state.emit_and_seed_origin_chunk(payload, MediaKind::Video);
+                    }
+                }
+
                 // Every 5 seconds: evict stale swarm peers & refresh stream metadata
                 if counter.is_multiple_of(25) {
-                    lock_unpoison(&bg_state.swarm).evict_stale(now_ms);
+                    let evicted = lock_unpoison(&bg_state.swarm).evict_stale(now_ms);
+                    if !evicted.is_empty() {
+                        bg_state.broadcast_swarm_assignments();
+                    }
                     bg_state.sync_stream_metadata();
                 }
             }

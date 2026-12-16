@@ -12,11 +12,12 @@ use futures_util::{SinkExt, StreamExt};
 use rtci_live_chat::{ClientMsg, ModAction, Role, ServerEvent};
 use rtci_sfu::http::RETRY_AFTER_SECONDS;
 use rtci_sfu::sfu::{Role as SfuRole, SfuError};
-use rtci_swarm::{PeerCapabilities, PeerId, PeerStats};
+use rtci_swarm::{MediaKind, PeerCapabilities, PeerId, PeerStats, SwarmControl};
 use rtci_whip::server::{Endpoint, PatchKind, ServerRequest};
 use serde::{Deserialize, Serialize};
 
 use crate::state::{AppState, lock_unpoison, now_unix_ms};
+use crate::swarm_hub::SwarmWsOutbound;
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
 
@@ -30,7 +31,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/whep/{id}/layer", post(set_whep_layer))
         // WebRTC DataChannel chat/mod signaling (rtci)
         .route("/api/streams/{channel}/dc", post(handle_dc_offer))
-        // P2P Swarm tracker signaling (rtci-swarm)
+        // P2P Swarm tracker signaling & origin chunk endpoints (rtci-swarm)
         .route("/api/streams/{channel}/swarm", get(get_swarm_info))
         .route(
             "/api/streams/{channel}/swarm/register",
@@ -40,6 +41,15 @@ pub fn build_router(state: AppState) -> Router {
             "/api/streams/{channel}/swarm/heartbeat",
             post(swarm_heartbeat),
         )
+        .route(
+            "/api/streams/{channel}/swarm/emit-test-chunk",
+            post(emit_swarm_test_chunk),
+        )
+        .route(
+            "/api/streams/{channel}/swarm/chunk/{gop}/{frame}",
+            get(get_swarm_origin_chunk),
+        )
+        .route("/ws/swarm/{channel}", get(ws_swarm_upgrade))
         // Authoritative chat WebSocket fallback
         .route("/ws/chat/{channel}", get(ws_chat_upgrade))
         // Streamer admin / moderation REST API
@@ -220,6 +230,9 @@ async fn handle_dc_offer(
         let mut chat = lock_unpoison(&app.chat);
         let default_role = if is_admin { Role::Owner } else { Role::Viewer };
         chat.ensure_user(&user_id, &display_name, default_role);
+        if chat.user(&user_id).is_some_and(|u| u.channel_points == 0) {
+            let _ = chat.accrue_channel_points(&user_id, 500, 0);
+        }
     }
 
     let now = app.runtime.now();
@@ -257,8 +270,7 @@ async fn get_swarm_info(
     if channel != app.config.channel {
         return Err(StatusCode::NOT_FOUND);
     }
-    let pk = app.origin_signer.public_key_bytes();
-    let pk_hex = hex_encode(&pk);
+    let pk_hex = app.origin_public_key_hex();
     let swarm = lock_unpoison(&app.swarm);
     Ok(Json(SwarmInfoResponse {
         channel,
@@ -328,15 +340,229 @@ async fn swarm_heartbeat(
     };
 
     // Award natural anti-leech Channel Points bonus for viewers uploading chunks to peers!
-    if let Some(uid) = req.user_id {
+    if let Some(uid) = req.user_id.filter(|s| !s.trim().is_empty()) {
         let bonus = (req.stats.p2p_chunks_tx / 10).min(100);
-        let ev = lock_unpoison(&app.chat).accrue_channel_points(&uid, 10, bonus);
+        let ev = {
+            let mut chat = lock_unpoison(&app.chat);
+            chat.ensure_user(&uid, &uid, Role::Viewer);
+            chat.accrue_channel_points(&uid, 10, bonus)
+        };
         if let Some(ev) = ev {
             app.broadcast_event(&ev);
         }
     }
 
     Ok(Json(assignment))
+}
+
+#[derive(Deserialize, Default)]
+struct EmitTestChunkReq {
+    payload_text: Option<String>,
+    count: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct EmitTestChunkResp {
+    emitted: usize,
+    delivered_to_seeds: usize,
+    seed_peers: Vec<String>,
+    latest_gop: u32,
+    latest_frame: u16,
+    stream_id: u32,
+}
+
+async fn emit_swarm_test_chunk(
+    State(app): State<AppState>,
+    Path(channel): Path<String>,
+    body: axum::body::Bytes,
+) -> Result<Json<EmitTestChunkResp>, StatusCode> {
+    if channel != app.config.channel {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let req: EmitTestChunkReq = serde_json::from_slice(&body).unwrap_or_default();
+    let count = req.count.unwrap_or(1).clamp(1, 30);
+    let base_text = req
+        .payload_text
+        .unwrap_or_else(|| format!("rtci-live-test-chunk-{}", now_unix_ms()));
+
+    let mut total_delivered = 0usize;
+    let mut latest_gop = 0u32;
+    let mut latest_frame = 0u16;
+    let mut last_seeds = Vec::new();
+
+    for i in 0..count {
+        let payload = if count == 1 {
+            base_text.clone().into_bytes()
+        } else {
+            format!("{base_text}#{i}").into_bytes()
+        };
+        let (chunk, delivered, seeds) = app
+            .emit_and_seed_origin_chunk(payload, MediaKind::Video)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        total_delivered += delivered;
+        latest_gop = chunk.header.chunk_id.gop_seq;
+        latest_frame = chunk.header.chunk_id.frame_idx;
+        last_seeds = seeds;
+    }
+
+    Ok(Json(EmitTestChunkResp {
+        emitted: count,
+        delivered_to_seeds: total_delivered,
+        seed_peers: last_seeds,
+        latest_gop,
+        latest_frame,
+        stream_id: app.stream_id.0,
+    }))
+}
+
+async fn get_swarm_origin_chunk(
+    State(app): State<AppState>,
+    Path((channel, gop, frame)): Path<(String, u32, u16)>,
+) -> Response {
+    if channel != app.config.channel {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let chunk = lock_unpoison(&app.swarm_hub).get_cached_chunk(gop, frame);
+    let Some(chunk) = chunk else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match SwarmControl::Chunk(chunk).encode() {
+        Ok(wire) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/octet-stream")],
+            wire,
+        )
+            .into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct WsSwarmQuery {
+    peer_id: Option<String>,
+    user_id: Option<String>,
+    rtt_ms: Option<u16>,
+    upload_kbps: Option<u32>,
+    metered: Option<bool>,
+    layer_id: Option<u8>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WsSwarmInbound {
+    Signal {
+        to: String,
+        payload: serde_json::Value,
+    },
+    ReportBadChunk {
+        suspect: String,
+    },
+    Ping,
+}
+
+async fn ws_swarm_upgrade(
+    State(app): State<AppState>,
+    Path(channel): Path<String>,
+    Query(query): Query<WsSwarmQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if channel != app.config.channel {
+        return (StatusCode::NOT_FOUND, "unknown channel").into_response();
+    }
+    let peer_id = query
+        .peer_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("peer-{}", now_unix_ms() % 1_000_000));
+    let user_id = query.user_id.filter(|s| !s.trim().is_empty());
+    let caps = PeerCapabilities {
+        rtt_ms: query.rtt_ms.unwrap_or(25),
+        upload_kbps: query.upload_kbps.unwrap_or(15_000),
+        metered: query.metered.unwrap_or(false),
+        layer_id: query.layer_id.unwrap_or(1),
+        ..PeerCapabilities::default()
+    };
+
+    ws.on_upgrade(move |socket| handle_ws_swarm_connection(app, socket, peer_id, user_id, caps))
+}
+
+async fn handle_ws_swarm_connection(
+    app: AppState,
+    socket: WebSocket,
+    peer_id: String,
+    user_id: Option<String>,
+    caps: PeerCapabilities,
+) {
+    if let Some(ref uid) = user_id {
+        lock_unpoison(&app.chat).ensure_user(uid, uid, Role::Viewer);
+    }
+
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<SwarmWsOutbound>();
+    {
+        let mut swarm = lock_unpoison(&app.swarm);
+        swarm.register_peer(
+            app.stream_id,
+            PeerId::new(peer_id.clone()),
+            caps,
+            now_unix_ms(),
+        );
+        let mut hub = lock_unpoison(&app.swarm_hub);
+        hub.register_ws(peer_id.clone(), out_tx.clone());
+    }
+    app.broadcast_swarm_assignments();
+    app.sync_stream_metadata();
+
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let writer = tokio::spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
+            let ws_msg = match msg {
+                SwarmWsOutbound::Text(text) => Message::Text(text.into()),
+                SwarmWsOutbound::Binary(bin) => Message::Binary(bin.into()),
+            };
+            if ws_tx.send(ws_msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    while let Some(Ok(msg)) = ws_rx.next().await {
+        match msg {
+            Message::Text(text) => {
+                if let Ok(inbound) = serde_json::from_str::<WsSwarmInbound>(&text) {
+                    match inbound {
+                        WsSwarmInbound::Signal { to, payload } => {
+                            lock_unpoison(&app.swarm_hub).relay_signal(&peer_id, &to, payload);
+                        }
+                        WsSwarmInbound::ReportBadChunk { suspect } => {
+                            let quarantined = lock_unpoison(&app.swarm).report_bad_chunk(
+                                app.stream_id,
+                                &PeerId::new(peer_id.clone()),
+                                &PeerId::new(suspect),
+                            );
+                            if quarantined {
+                                app.broadcast_swarm_assignments();
+                            }
+                        }
+                        WsSwarmInbound::Ping => {
+                            let _ =
+                                out_tx.send(SwarmWsOutbound::Text(r#"{"type":"pong"}"#.to_owned()));
+                        }
+                    }
+                }
+            }
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+
+    writer.abort();
+    {
+        let mut swarm = lock_unpoison(&app.swarm);
+        swarm.remove_peer(app.stream_id, &PeerId::new(peer_id.clone()));
+        let mut hub = lock_unpoison(&app.swarm_hub);
+        hub.unregister_ws(&peer_id);
+    }
+    app.broadcast_swarm_assignments();
+    app.sync_stream_metadata();
 }
 
 #[derive(Deserialize)]
@@ -491,6 +717,7 @@ struct ChannelInfoResponse {
     ws_chat_path: String,
     dc_signaling_path: String,
     swarm_path: String,
+    ws_swarm_path: String,
     media_udp_addr: String,
     dc_udp_addr: String,
     snapshot: ServerEvent,
@@ -508,6 +735,7 @@ async fn get_channel_info(State(app): State<AppState>) -> Json<ChannelInfoRespon
         ws_chat_path: format!("/ws/chat/{ch}"),
         dc_signaling_path: format!("/api/streams/{ch}/dc"),
         swarm_path: format!("/api/streams/{ch}/swarm"),
+        ws_swarm_path: format!("/ws/swarm/{ch}"),
         media_udp_addr: app.media_udp_addr.to_string(),
         dc_udp_addr: app.dc_udp_addr.to_string(),
         snapshot: chat.snapshot_for("owner"),
@@ -762,14 +990,4 @@ fn is_admin_bearer(headers: &HeaderMap, expected_token: &str) -> bool {
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .is_some_and(|token| token == expected_token)
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0F) as usize] as char);
-    }
-    out
 }

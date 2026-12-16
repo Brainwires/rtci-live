@@ -1,6 +1,6 @@
 # `rtci-live`
 
-**Sub-second P2P-assisted live broadcast server & reusable WebRTC swarm CDN overlay built on [`rtci 1.0`](https://crates.io/crates/rtci).**
+**Sub-second P2P-assisted live broadcast server & reusable WebRTC swarm CDN overlay built on [`rtci 1.1`](https://crates.io/crates/rtci).**
 
 `rtci-live` splits live streaming cleanly into two planes:
 
@@ -38,7 +38,7 @@
 |---|---|
 | [`crates/rtci-swarm`](crates/rtci-swarm) | Standalone, pure sans-I/O P2P WebRTC CDN core (`#![forbid(unsafe_code)]`): deterministic binary `Chunk` framing, Ed25519 `OriginSigner`/`ChunkVerifier`, GOP/keyframe-indexed `RingBuffer`, bounded-degree (`K = 4..=6`) `SwarmTracker`, `SwarmControl` (`HAVE`/`WANT`/`CHUNK`/`BACKPRESSURE`/`STATS`), and `PeerSession` with stall-triggered origin fallback. |
 | [`crates/rtci-live-chat`](crates/rtci-live-chat) | Pure deterministic server-authoritative chat, moderation, and Twitch-inspired interactive engine (`Owner`/`Moderator`/`Vip`/`Subscriber`/`Viewer`/`Guest`, strict hierarchy, Ban/Timeout/Delete/Clear/Slow/Followers/Sub/Emote/Allowlist-Only speaker control, AutoMod word filter, Pinned messages, Polls, Predictions, Channel Points & Redemptions, Reactions, Clips, Raids, Hosts). |
-| [`apps/rtci-live-server`](apps/rtci-live-server) | Single-binary broadcast server on `rtci 1.0.0`, `rtci-sfu 1.0.0`, `rtci-whip 1.0.0`, `rtci-stream-driver 1.0.0`, and `axum 0.8` with embedded Twitch/YouTube-style dark studio UI. |
+| [`apps/rtci-live-server`](apps/rtci-live-server) | Single-binary broadcast server on `rtci 1.1.0`, `rtci-sfu 1.1.0`, `rtci-whip 1.1.0`, `rtci-stream-driver 1.1.0`, and `axum 0.8` with embedded Twitch/YouTube-style dark studio UI. |
 
 ---
 

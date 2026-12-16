@@ -1,4 +1,4 @@
-//! Sans-I/O WebRTC DataChannel hub built directly on `rtci 1.0.0` + `UfragMux`.
+//! Sans-I/O WebRTC DataChannel hub built directly on `rtci 1.1.0` + `UfragMux`.
 //!
 //! Accepts browser/native WebRTC DataChannel offers (`chat` and `mod` channels) on a shared UDP
 //! port and bridges JSON [`rtci_live_chat::ClientMsg`] / [`rtci_live_chat::ServerEvent`] frames

@@ -15,10 +15,10 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/Brainwires/rtci-live"
 
 [workspace.dependencies]
-rtci = "1.0.0"
-rtci-sfu = { version = "1.0.0", features = ["whip", "driver"] }
-rtci-whip = "1.0.0"
-rtci-stream-driver = "1.0.0"
+rtci = "1.1.0"
+rtci-sfu = { version = "1.1.0", features = ["whip", "driver"] }
+rtci-whip = "1.1.0"
+rtci-stream-driver = "1.1.0"
 
 rtci-swarm = { path = "crates/rtci-swarm", version = "0.1.0" }
 rtci-live-chat = { path = "crates/rtci-live-chat", version = "0.1.0" }

@@ -463,6 +463,28 @@ impl SwarmTracker {
             .collect()
     }
 
+    /// Returns the current [`SwarmAssignment`] for `peer_id` in `stream_id`, if registered.
+    pub fn assignment_for(&self, stream_id: StreamId, peer_id: &PeerId) -> Option<SwarmAssignment> {
+        let swarm = self.streams.get(&stream_id)?;
+        if !swarm.peers.contains_key(peer_id) {
+            return None;
+        }
+        Some(self.build_assignment(stream_id, peer_id))
+    }
+
+    /// Returns all active (non-quarantined) Tier-0 origin seed peer IDs for `stream_id`.
+    pub fn seed_peer_ids(&self, stream_id: StreamId) -> Vec<PeerId> {
+        let Some(swarm) = self.streams.get(&stream_id) else {
+            return Vec::new();
+        };
+        swarm
+            .peers
+            .values()
+            .filter(|p| p.is_seed && !p.quarantined)
+            .map(|p| p.peer_id.clone())
+            .collect()
+    }
+
     /// Returns aggregated telemetry metrics for `stream_id`.
     pub fn metrics(&self, stream_id: StreamId) -> SwarmMetricsSnapshot {
         let Some(swarm) = self.streams.get(&stream_id) else {

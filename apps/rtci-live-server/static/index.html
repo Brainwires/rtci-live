@@ -196,6 +196,7 @@
       <span class="pill" id="viewersPill">0 viewers</span>
       <span class="pill" id="latencyPill">RTT: -- ms</span>
       <span class="pill" id="bitratePill">-- kbps</span>
+      <span class="pill p2p" id="swarmPill">Swarm: connecting...</span>
       <span class="pill p2p" id="offloadPill">P2P Offload: 0%</span>
       <button id="toggleStudioBtn" class="primary">Go Live Studio</button>
     </div>
@@ -215,7 +216,7 @@
       <div class="controls-bar">
         <div class="stream-meta">
           <h2 id="streamTitle">rtci-live Broadcast</h2>
-          <small id="streamCategory">Technology • Powered by rtci 1.0 SFU + rtci-swarm</small>
+          <small id="streamCategory">Technology • Powered by rtci 1.1 SFU + rtci-swarm</small>
         </div>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
           <button id="watchBtn" class="primary">Watch (WHEP)</button>
@@ -261,6 +262,7 @@
               <button id="publishCamBtn" class="primary">Go Live (Camera + Mic)</button>
               <button id="publishScreenBtn">Share Screen</button>
               <button id="stopPublishBtn" class="danger" disabled>Stop Broadcast</button>
+              <button id="emitSwarmChunkBtn" title="Emit a signed Ed25519 origin chunk to Tier-0 Seed peers for P2P testing">Emit Swarm Chunk</button>
             </div>
           </div>
           <div>
@@ -313,8 +315,20 @@
 <script>
 (() => {
   const $ = (id) => document.getElementById(id);
-  let channelInfo = { channel: "live", whip_path: "/whip/dev-stream-key", whep_path: "/whep/live", ws_chat_path: "/ws/chat/live" };
+  let channelInfo = {
+    channel: "live",
+    whip_path: "/whip/dev-stream-key",
+    whep_path: "/whep/live",
+    ws_chat_path: "/ws/chat/live",
+    dc_signaling_path: "/api/streams/live/dc",
+    swarm_path: "/api/streams/live/swarm",
+    ws_swarm_path: "/ws/swarm/live",
+  };
   let ws = null;
+  let chatPc = null;
+  let chatDc = null;
+  let chatSessionSeq = 0;
+  let myUserId = "viewer";
   let myRole = "viewer";
   let currentModes = {};
   let activePoll = null;
@@ -326,6 +340,7 @@
   let localStream = null;
   let lastBytesReceived = 0;
   let lastStatsTs = 0;
+  let swarmClient = null;
 
   async function init() {
     try {
@@ -342,6 +357,8 @@
     }
     $("displayNameInput").value = "Viewer-" + Math.floor(100 + Math.random() * 900);
     connectChat();
+    swarmClient = new SwarmClient();
+    swarmClient.start();
     setInterval(pollMetrics, 1500);
     setInterval(pollWhepStats, 1500);
   }
@@ -357,7 +374,7 @@
 
   function applyMetadata(meta) {
     $("streamTitle").textContent = meta.title;
-    $("streamCategory").textContent = `${meta.category} • Channel /${meta.channel} • rtci 1.0 SFU + rtci-swarm`;
+    $("streamCategory").textContent = `${meta.category} • Channel /${meta.channel} • rtci 1.1 SFU + rtci-swarm`;
     $("viewersPill").textContent = `${meta.viewer_count} viewer${meta.viewer_count === 1 ? "" : "s"}`;
     $("liveDot").classList.toggle("live", !!meta.is_live);
     $("livePill").classList.toggle("live", !!meta.is_live);
@@ -383,26 +400,106 @@
     $("modBar").classList.toggle("visible", staff);
   }
 
-  function connectChat() {
-    if (ws) { ws.close(); ws = null; }
-    const name = encodeURIComponent($("displayNameInput").value.trim() || "Viewer");
-    const uid = encodeURIComponent($("displayNameInput").value.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "") || "viewer");
-    const token = $("adminTokenInput").value.trim();
+  function closeChatTransports() {
+    if (chatDc) { try { chatDc.close(); } catch {} chatDc = null; }
+    if (chatPc) { try { chatPc.close(); } catch {} chatPc = null; }
+    if (ws) { try { ws.close(); } catch {} ws = null; }
+  }
+
+  function connectChatWsFallback(seq, uid, name, token) {
+    if (seq !== chatSessionSeq) return;
+    if (ws) { try { ws.close(); } catch {} ws = null; }
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const qs = `user_id=${uid}&display_name=${name}` + (token ? `&token=${encodeURIComponent(token)}` : "");
+    const qs = `user_id=${encodeURIComponent(uid)}&display_name=${encodeURIComponent(name)}` + (token ? `&token=${encodeURIComponent(token)}` : "");
     ws = new WebSocket(`${proto}//${location.host}${channelInfo.ws_chat_path}?${qs}`);
-    $("chatConnState").textContent = "Connecting...";
-    ws.onopen = () => { $("chatConnState").textContent = "Connected (Authoritative)"; };
-    ws.onclose = () => { $("chatConnState").textContent = "Disconnected"; };
+    $("chatConnState").textContent = "Connecting (WS)...";
+    ws.onopen = () => {
+      if (seq === chatSessionSeq) $("chatConnState").textContent = "Connected (WS Fallback)";
+    };
+    ws.onclose = () => {
+      if (seq === chatSessionSeq) $("chatConnState").textContent = "Disconnected";
+    };
     ws.onmessage = (ev) => {
+      if (seq !== chatSessionSeq) return;
       try { handleServerEvent(JSON.parse(ev.data)); } catch (e) { console.error(e); }
     };
+  }
+
+  async function connectChat() {
+    const seq = ++chatSessionSeq;
+    closeChatTransports();
+    const name = $("displayNameInput").value.trim() || "Viewer";
+    const uid = name.toLowerCase().replace(/[^a-z0-9_-]/g, "") || "viewer";
+    const token = $("adminTokenInput").value.trim();
+    myUserId = token ? "owner" : uid;
+    if (swarmClient) swarmClient.setUserId(myUserId);
+    $("chatConnState").textContent = "Connecting (WebRTC DC)...";
+
+    try {
+      const pc = new RTCPeerConnection();
+      chatPc = pc;
+      const dc = pc.createDataChannel("chat", { ordered: true });
+      chatDc = dc;
+
+      const openPromise = new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("DC open timeout")), 3500);
+        dc.onopen = () => { clearTimeout(timer); resolve(); };
+        dc.onerror = () => { clearTimeout(timer); reject(new Error("DC error")); };
+        pc.onconnectionstatechange = () => {
+          if (pc.connectionState === "failed" || pc.connectionState === "closed") {
+            clearTimeout(timer);
+            reject(new Error("PC " + pc.connectionState));
+          }
+        };
+      });
+
+      dc.onmessage = (ev) => {
+        if (seq !== chatSessionSeq) return;
+        try { handleServerEvent(JSON.parse(ev.data)); } catch (e) { console.error(e); }
+      };
+
+      await pc.setLocalDescription(await pc.createOffer());
+      await new Promise(done => {
+        if (pc.iceGatheringState === "complete") return done();
+        pc.onicegatheringstatechange = () => pc.iceGatheringState === "complete" && done();
+        setTimeout(done, 1200);
+      });
+      if (seq !== chatSessionSeq) { pc.close(); return; }
+
+      const headers = { "Content-Type": "application/sdp" };
+      if (token) headers["Authorization"] = `Bearer ${token}`;
+      const dcPath = channelInfo.dc_signaling_path || `/api/streams/${channelInfo.channel}/dc`;
+      const r = await fetch(
+        `${dcPath}?user_id=${encodeURIComponent(uid)}&display_name=${encodeURIComponent(name)}`,
+        { method: "POST", headers, body: pc.localDescription.sdp }
+      );
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      await pc.setRemoteDescription({ type: "answer", sdp: await r.text() });
+      await openPromise;
+      if (seq !== chatSessionSeq) { pc.close(); return; }
+
+      $("chatConnState").textContent = "Connected (WebRTC DC)";
+      dc.onclose = () => {
+        if (seq === chatSessionSeq && (!ws || ws.readyState !== WebSocket.OPEN)) {
+          connectChatWsFallback(seq, uid, name, token);
+        }
+      };
+    } catch (e) {
+      if (seq !== chatSessionSeq) return;
+      console.warn("WebRTC DataChannel chat unavailable, falling back to WS:", e.message || e);
+      if (chatDc) { try { chatDc.close(); } catch {} chatDc = null; }
+      if (chatPc) { try { chatPc.close(); } catch {} chatPc = null; }
+      connectChatWsFallback(seq, uid, name, token);
+    }
   }
   $("reconnectChatBtn").onclick = connectChat;
 
   function sendWs(obj) {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(obj));
+    const payload = JSON.stringify(obj);
+    if (chatDc && chatDc.readyState === "open") {
+      chatDc.send(payload);
+    } else if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(payload);
     }
   }
 
@@ -694,6 +791,621 @@
     $("publishStatus").classList.remove("live");
     $("stopPublishBtn").disabled = true;
   };
+
+  $("emitSwarmChunkBtn").onclick = async () => {
+    try {
+      const r = await fetch(`/api/streams/${encodeURIComponent(channelInfo.channel)}/swarm/emit-test-chunk`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ count: 1 })
+      });
+      if (r.ok) {
+        const res = await r.json();
+        appendSystem(`Emitted signed swarm chunk GOP ${res.latest_gop} frame ${res.latest_frame} to ${res.delivered_to_seeds} seed peer(s).`);
+      }
+    } catch (e) {
+      console.error("emit chunk failed", e);
+    }
+  };
+
+  // =========================================================================
+  // rtci-swarm Browser P2P RTCDataChannel Client (Ed25519 Verified Chunks)
+  // =========================================================================
+  const SWARM_TAG_HAVE = 1;
+  const SWARM_TAG_WANT = 2;
+  const SWARM_TAG_CHUNK = 3;
+  const SWARM_TAG_BACKPRESSURE = 4;
+  const SWARM_TAG_STATS = 5;
+  const SWARM_CHUNK_HEADER_LEN = 98;
+  const SWARM_SIGNING_DOMAIN = new TextEncoder().encode("rtci-swarm-chunk-v1");
+
+  function hexToBytes(hex) {
+    const clean = String(hex || "").trim();
+    const out = new Uint8Array(clean.length / 2);
+    for (let i = 0; i < out.length; i++) {
+      out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+    }
+    return out;
+  }
+
+  function chunkKey(id) {
+    return `${id.gop_seq}:${id.frame_idx}:${id.frag_idx}`;
+  }
+
+  function writeChunkId(view, offset, id) {
+    view.setUint32(offset, id.gop_seq, false);
+    view.setUint16(offset + 4, id.frame_idx, false);
+    view.setUint16(offset + 6, id.frag_idx, false);
+  }
+
+  function readChunkId(view, offset) {
+    return {
+      gop_seq: view.getUint32(offset, false),
+      frame_idx: view.getUint16(offset + 4, false),
+      frag_idx: view.getUint16(offset + 6, false),
+    };
+  }
+
+  function encodeSwarmHave(streamId, layerId, latest, available) {
+    const list = available.slice(0, 256);
+    const buf = new ArrayBuffer(1 + 4 + 1 + 8 + 2 + list.length * 8);
+    const view = new DataView(buf);
+    view.setUint8(0, SWARM_TAG_HAVE);
+    view.setUint32(1, streamId >>> 0, false);
+    view.setUint8(5, layerId & 0xff);
+    writeChunkId(view, 6, latest);
+    view.setUint16(14, list.length, false);
+    for (let i = 0; i < list.length; i++) {
+      writeChunkId(view, 16 + i * 8, list[i]);
+    }
+    return new Uint8Array(buf);
+  }
+
+  function encodeSwarmWant(streamId, layerId, deadlineMs, chunks) {
+    const list = chunks.slice(0, 64);
+    const buf = new ArrayBuffer(1 + 4 + 1 + 2 + 2 + list.length * 8);
+    const view = new DataView(buf);
+    view.setUint8(0, SWARM_TAG_WANT);
+    view.setUint32(1, streamId >>> 0, false);
+    view.setUint8(5, layerId & 0xff);
+    view.setUint16(6, deadlineMs & 0xffff, false);
+    view.setUint16(8, list.length, false);
+    for (let i = 0; i < list.length; i++) {
+      writeChunkId(view, 10 + i * 8, list[i]);
+    }
+    return new Uint8Array(buf);
+  }
+
+  function decodeSwarmChunkBytes(chunkBytes) {
+    if (chunkBytes.length < SWARM_CHUNK_HEADER_LEN) return null;
+    if (
+      chunkBytes[0] !== 0x52 || chunkBytes[1] !== 0x54 ||
+      chunkBytes[2] !== 0x53 || chunkBytes[3] !== 0x57
+    ) return null; // "RTSW"
+    if (chunkBytes[4] !== 1) return null; // wire version 1
+    const view = new DataView(chunkBytes.buffer, chunkBytes.byteOffset, chunkBytes.byteLength);
+    const stream_id = view.getUint32(5, false);
+    const layer_id = view.getUint8(9);
+    const kind = view.getUint8(10);
+    const flags = view.getUint8(11);
+    const frag_count = view.getUint16(12, false);
+    const gop_seq = view.getUint32(14, false);
+    const frame_idx = view.getUint16(18, false);
+    const frag_idx = view.getUint16(20, false);
+    const payload_len = view.getUint32(30, false);
+    if (kind > 2 || frag_count === 0 || frag_idx >= frag_count) return null;
+    if (SWARM_CHUNK_HEADER_LEN + payload_len !== chunkBytes.length) return null;
+    const signature = chunkBytes.subarray(34, 98);
+    const payload = chunkBytes.subarray(98, 98 + payload_len);
+    return {
+      stream_id,
+      layer_id,
+      kind,
+      flags,
+      frag_count,
+      chunk_id: { gop_seq, frame_idx, frag_idx },
+      pts_bytes: chunkBytes.subarray(22, 30),
+      payload_len,
+      signature,
+      payload,
+      rawChunkBytes: chunkBytes,
+    };
+  }
+
+  function decodeSwarmControl(u8) {
+    if (!u8 || u8.length < 1) return null;
+    const tag = u8[0];
+    const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    if (tag === SWARM_TAG_HAVE) {
+      if (u8.length < 16) return null;
+      const stream_id = view.getUint32(1, false);
+      const layer_id = view.getUint8(5);
+      const latest = readChunkId(view, 6);
+      const count = view.getUint16(14, false);
+      if (count > 256 || u8.length !== 16 + count * 8) return null;
+      const available = [];
+      for (let i = 0; i < count; i++) {
+        available.push(readChunkId(view, 16 + i * 8));
+      }
+      return { type: "have", stream_id, layer_id, latest, available };
+    }
+    if (tag === SWARM_TAG_WANT) {
+      if (u8.length < 10) return null;
+      const stream_id = view.getUint32(1, false);
+      const layer_id = view.getUint8(5);
+      const deadline_ms = view.getUint16(6, false);
+      const count = view.getUint16(8, false);
+      if (count > 64 || u8.length !== 10 + count * 8) return null;
+      const chunks = [];
+      for (let i = 0; i < count; i++) {
+        chunks.push(readChunkId(view, 10 + i * 8));
+      }
+      return { type: "want", stream_id, layer_id, deadline_ms, chunks };
+    }
+    if (tag === SWARM_TAG_CHUNK) {
+      const chunk = decodeSwarmChunkBytes(u8.subarray(1));
+      if (!chunk) return null;
+      return { type: "chunk", chunk, wire: u8 };
+    }
+    if (tag === SWARM_TAG_BACKPRESSURE && u8.length === 8) {
+      return {
+        type: "backpressure",
+        paused: u8[1] !== 0,
+        suggested_rate_kbps: view.getUint32(2, false),
+        queue_depth: view.getUint16(6, false),
+      };
+    }
+    if (tag === SWARM_TAG_STATS && u8.length === 35) {
+      return { type: "stats", rtt_ms: view.getUint16(1, false), upload_kbps: view.getUint32(3, false) };
+    }
+    return null;
+  }
+
+  class SwarmClient {
+    constructor() {
+      this.peerId = "peer-" + Math.random().toString(36).slice(2, 10);
+      this.userId = myUserId;
+      this.ws = null;
+      this.streamId = null;
+      this.assignment = null;
+      this.originKeyHex = null;
+      this.originVerifyKey = null;
+      this.ed25519Supported = true;
+      this.peers = new Map(); // remotePeerId -> { pc, dc, pendingIce: [], helloSent }
+      this.cache = new Map(); // chunkKey -> { id, layer_id, wire: Uint8Array }
+      this.maxCache = 256;
+      this.pendingFallbackTimers = new Map(); // chunkKey -> timeoutId
+      this.stats = {
+        rtt_ms: 20,
+        upload_kbps: 15000,
+        p2p_chunks_rx: 0,
+        origin_chunks_rx: 0,
+        p2p_chunks_tx: 0,
+        dropped_invalid: 0,
+      };
+      this.verifiedChunks = 0;
+      this.heartbeatTimer = null;
+    }
+
+    setUserId(uid) {
+      this.userId = uid || this.userId;
+    }
+
+    start() {
+      this.connectWs();
+      if (!this.heartbeatTimer) {
+        this.heartbeatTimer = setInterval(() => this.sendHeartbeat(), 3000);
+      }
+    }
+
+    connectWs() {
+      if (this.ws) { try { this.ws.close(); } catch {} this.ws = null; }
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      const wsPath = channelInfo.ws_swarm_path || `/ws/swarm/${channelInfo.channel}`;
+      const qs = `peer_id=${encodeURIComponent(this.peerId)}&user_id=${encodeURIComponent(this.userId || "")}`;
+      const ws = new WebSocket(`${proto}//${location.host}${wsPath}?${qs}`);
+      ws.binaryType = "arraybuffer";
+      this.ws = ws;
+
+      ws.onopen = () => this.updateHud();
+      ws.onclose = () => {
+        this.updateHud();
+        setTimeout(() => this.connectWs(), 2500);
+      };
+      ws.onmessage = async (ev) => {
+        if (ev.data instanceof ArrayBuffer) {
+          await this.handleOriginBinaryFrame(new Uint8Array(ev.data));
+          return;
+        }
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === "assignment") {
+            await this.handleAssignment(msg);
+          } else if (msg.type === "signal") {
+            await this.handleSignal(msg.from, msg.payload);
+          }
+        } catch (e) {
+          console.error("swarm ws message error", e);
+        }
+      };
+    }
+
+    sendWsJson(obj) {
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.ws.send(JSON.stringify(obj));
+      }
+    }
+
+    async ensureOriginKey(hex) {
+      if (!hex || hex === this.originKeyHex) return;
+      this.originKeyHex = hex;
+      if (!globalThis.crypto || !crypto.subtle) {
+        this.ed25519Supported = false;
+        return;
+      }
+      try {
+        const raw = hexToBytes(hex);
+        this.originVerifyKey = await crypto.subtle.importKey(
+          "raw",
+          raw,
+          { name: "Ed25519" },
+          false,
+          ["verify"]
+        );
+        this.ed25519Supported = true;
+      } catch (e) {
+        console.warn("WebCrypto Ed25519 not supported in this browser context:", e);
+        this.ed25519Supported = false;
+        this.originVerifyKey = null;
+      }
+    }
+
+    async verifyChunk(chunk) {
+      if (this.streamId !== null && chunk.stream_id !== this.streamId) return false;
+      if (!this.ed25519Supported || !this.originVerifyKey) return true;
+      try {
+        const payloadHash = new Uint8Array(await crypto.subtle.digest("SHA-256", chunk.payload));
+        const preimage = new Uint8Array(80);
+        const view = new DataView(preimage.buffer);
+        preimage.set(SWARM_SIGNING_DOMAIN, 0);              // 0..19
+        view.setUint32(19, chunk.stream_id >>> 0, false);   // 19..23
+        view.setUint8(23, chunk.layer_id);                  // 23
+        view.setUint32(24, chunk.chunk_id.gop_seq, false);  // 24..28
+        view.setUint16(28, chunk.chunk_id.frame_idx, false);// 28..30
+        view.setUint16(30, chunk.chunk_id.frag_idx, false); // 30..32
+        view.setUint8(32, chunk.kind);                      // 32
+        preimage.set(chunk.pts_bytes, 33);                  // 33..41 (exact u64 BE bytes)
+        view.setUint8(41, chunk.flags);                     // 41
+        view.setUint16(42, chunk.frag_count, false);        // 42..44
+        view.setUint32(44, chunk.payload_len >>> 0, false); // 44..48
+        preimage.set(payloadHash, 48);                      // 48..80
+        const digest = await crypto.subtle.digest("SHA-256", preimage);
+        return await crypto.subtle.verify(
+          { name: "Ed25519" },
+          this.originVerifyKey,
+          chunk.signature,
+          digest
+        );
+      } catch (e) {
+        console.warn("Ed25519 verify error", e);
+        return false;
+      }
+    }
+
+    async handleAssignment(msg) {
+      this.streamId = msg.stream_id;
+      this.assignment = msg.assignment;
+      await this.ensureOriginKey(msg.origin_public_key_hex);
+      const neighbors = (this.assignment && this.assignment.neighbors) || [];
+      for (const n of neighbors) {
+        const remoteId = typeof n.peer_id === "string" ? n.peer_id : String(n.peer_id);
+        if (!remoteId || remoteId === this.peerId) continue;
+        if (this.peers.has(remoteId)) continue;
+        if (this.peerId < remoteId) {
+          await this.initiatePeer(remoteId);
+        } else {
+          // Nudge lexicographically smaller peer to initiate offer without glare
+          this.sendWsJson({ type: "signal", to: remoteId, payload: { hello: true } });
+        }
+      }
+      this.updateHud();
+    }
+
+    createPeerEntry(remoteId) {
+      const pc = new RTCPeerConnection();
+      const entry = { pc, dc: null, pendingIce: [] };
+      this.peers.set(remoteId, entry);
+
+      pc.onicecandidate = (ev) => {
+        if (ev.candidate) {
+          this.sendWsJson({
+            type: "signal",
+            to: remoteId,
+            payload: { candidate: ev.candidate },
+          });
+        }
+      };
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === "failed" || pc.connectionState === "closed") {
+          this.closePeer(remoteId);
+        }
+        this.updateHud();
+      };
+      pc.ondatachannel = (ev) => {
+        if (ev.channel && ev.channel.label === "swarm") {
+          this.attachDataChannel(remoteId, entry, ev.channel);
+        }
+      };
+      return entry;
+    }
+
+    attachDataChannel(remoteId, entry, dc) {
+      entry.dc = dc;
+      dc.binaryType = "arraybuffer";
+      dc.onopen = () => {
+        this.updateHud();
+        this.sendHaveToPeer(remoteId);
+      };
+      dc.onclose = () => this.updateHud();
+      dc.onmessage = async (ev) => {
+        if (!(ev.data instanceof ArrayBuffer)) return;
+        await this.handleP2pMessage(remoteId, new Uint8Array(ev.data));
+      };
+    }
+
+    async initiatePeer(remoteId) {
+      if (this.peers.has(remoteId)) return;
+      const entry = this.createPeerEntry(remoteId);
+      const dc = entry.pc.createDataChannel("swarm", { ordered: false, maxRetransmits: 2 });
+      this.attachDataChannel(remoteId, entry, dc);
+      try {
+        const offer = await entry.pc.createOffer();
+        await entry.pc.setLocalDescription(offer);
+        this.sendWsJson({
+          type: "signal",
+          to: remoteId,
+          payload: { sdp: entry.pc.localDescription },
+        });
+      } catch (e) {
+        console.error("swarm offer error", e);
+        this.closePeer(remoteId);
+      }
+    }
+
+    async handleSignal(fromId, payload) {
+      if (!fromId || !payload) return;
+      if (payload.hello) {
+        if (this.peerId < fromId && !this.peers.has(fromId)) {
+          await this.initiatePeer(fromId);
+        }
+        return;
+      }
+      let entry = this.peers.get(fromId);
+      if (payload.sdp) {
+        if (payload.sdp.type === "offer") {
+          if (!entry) entry = this.createPeerEntry(fromId);
+          await entry.pc.setRemoteDescription(payload.sdp);
+          for (const c of entry.pendingIce) {
+            await entry.pc.addIceCandidate(c).catch(() => {});
+          }
+          entry.pendingIce = [];
+          const answer = await entry.pc.createAnswer();
+          await entry.pc.setLocalDescription(answer);
+          this.sendWsJson({
+            type: "signal",
+            to: fromId,
+            payload: { sdp: entry.pc.localDescription },
+          });
+        } else if (payload.sdp.type === "answer" && entry) {
+          await entry.pc.setRemoteDescription(payload.sdp);
+          for (const c of entry.pendingIce) {
+            await entry.pc.addIceCandidate(c).catch(() => {});
+          }
+          entry.pendingIce = [];
+        }
+      } else if (payload.candidate) {
+        if (!entry) entry = this.createPeerEntry(fromId);
+        if (entry.pc.remoteDescription) {
+          await entry.pc.addIceCandidate(payload.candidate).catch(() => {});
+        } else {
+          entry.pendingIce.push(payload.candidate);
+        }
+      }
+    }
+
+    closePeer(remoteId) {
+      const entry = this.peers.get(remoteId);
+      if (!entry) return;
+      this.peers.delete(remoteId);
+      try { entry.dc?.close(); } catch {}
+      try { entry.pc?.close(); } catch {}
+      this.updateHud();
+    }
+
+    cacheChunk(chunk, wire, source) {
+      const key = chunkKey(chunk.chunk_id);
+      if (this.cache.has(key)) return false;
+      const timer = this.pendingFallbackTimers.get(key);
+      if (timer) {
+        clearTimeout(timer);
+        this.pendingFallbackTimers.delete(key);
+      }
+      this.cache.set(key, {
+        id: chunk.chunk_id,
+        layer_id: chunk.layer_id,
+        wire: new Uint8Array(wire),
+      });
+      while (this.cache.size > this.maxCache) {
+        const oldestKey = this.cache.keys().next().value;
+        this.cache.delete(oldestKey);
+      }
+      this.verifiedChunks += 1;
+      if (source === "origin") {
+        this.stats.origin_chunks_rx += 1;
+      } else {
+        this.stats.p2p_chunks_rx += 1;
+      }
+      this.updateHud();
+      return true;
+    }
+
+    async handleOriginBinaryFrame(u8) {
+      const msg = decodeSwarmControl(u8);
+      if (!msg || msg.type !== "chunk") return;
+      const valid = await this.verifyChunk(msg.chunk);
+      if (!valid) {
+        this.stats.dropped_invalid += 1;
+        this.updateHud();
+        return;
+      }
+      if (this.cacheChunk(msg.chunk, msg.wire, "origin")) {
+        this.broadcastHave(null);
+      }
+    }
+
+    async handleP2pMessage(remoteId, u8) {
+      const msg = decodeSwarmControl(u8);
+      if (!msg) return;
+      const entry = this.peers.get(remoteId);
+      if (!entry || !entry.dc || entry.dc.readyState !== "open") return;
+
+      if (msg.type === "have") {
+        const missing = [];
+        const seen = new Set();
+        const candidates = [...msg.available, msg.latest];
+        for (const id of candidates) {
+          const k = chunkKey(id);
+          if (!this.cache.has(k) && !this.pendingFallbackTimers.has(k) && !seen.has(k)) {
+            seen.add(k);
+            missing.push(id);
+          }
+        }
+        if (missing.length > 0 && this.streamId !== null) {
+          const deadline = (this.assignment && this.assignment.stall_fallback_ms) || 250;
+          const wantBytes = encodeSwarmWant(this.streamId, msg.layer_id, deadline, missing);
+          entry.dc.send(wantBytes);
+          for (const id of missing) {
+            this.scheduleOriginFallback(id, deadline);
+          }
+        }
+      } else if (msg.type === "want") {
+        for (const id of msg.chunks) {
+          const cached = this.cache.get(chunkKey(id));
+          if (cached && entry.dc.readyState === "open") {
+            entry.dc.send(cached.wire);
+            this.stats.p2p_chunks_tx += 1;
+          }
+        }
+        this.updateHud();
+      } else if (msg.type === "chunk") {
+        const valid = await this.verifyChunk(msg.chunk);
+        if (!valid) {
+          this.stats.dropped_invalid += 1;
+          this.sendWsJson({ type: "report_bad_chunk", suspect: remoteId });
+          this.updateHud();
+          return;
+        }
+        if (this.cacheChunk(msg.chunk, msg.wire, "p2p")) {
+          this.broadcastHave(remoteId);
+        }
+      }
+    }
+
+    scheduleOriginFallback(id, deadlineMs) {
+      const key = chunkKey(id);
+      if (this.cache.has(key) || this.pendingFallbackTimers.has(key)) return;
+      const waitMs = Math.max(400, deadlineMs * 2);
+      const timer = setTimeout(async () => {
+        this.pendingFallbackTimers.delete(key);
+        if (this.cache.has(key)) return;
+        try {
+          const r = await fetch(
+            `/api/streams/${encodeURIComponent(channelInfo.channel)}/swarm/chunk/${id.gop_seq}/${id.frame_idx}`
+          );
+          if (!r.ok) return;
+          const bytes = new Uint8Array(await r.arrayBuffer());
+          await this.handleOriginBinaryFrame(bytes);
+        } catch {}
+      }, waitMs);
+      this.pendingFallbackTimers.set(key, timer);
+    }
+
+    buildHaveBytes() {
+      if (this.streamId === null || this.cache.size === 0) return null;
+      const entries = Array.from(this.cache.values());
+      const recent = entries.slice(-32);
+      const latest = recent[recent.length - 1];
+      return encodeSwarmHave(
+        this.streamId,
+        latest.layer_id,
+        latest.id,
+        recent.map((e) => e.id)
+      );
+    }
+
+    sendHaveToPeer(remoteId) {
+      const bytes = this.buildHaveBytes();
+      if (!bytes) return;
+      const entry = this.peers.get(remoteId);
+      if (entry && entry.dc && entry.dc.readyState === "open") {
+        entry.dc.send(bytes);
+      }
+    }
+
+    broadcastHave(excludePeerId) {
+      const bytes = this.buildHaveBytes();
+      if (!bytes) return;
+      for (const [peerId, entry] of this.peers.entries()) {
+        if (peerId === excludePeerId) continue;
+        if (entry.dc && entry.dc.readyState === "open") {
+          entry.dc.send(bytes);
+        }
+      }
+    }
+
+    openNeighborCount() {
+      let n = 0;
+      for (const entry of this.peers.values()) {
+        if (entry.dc && entry.dc.readyState === "open") n += 1;
+      }
+      return n;
+    }
+
+    updateHud() {
+      const pill = $("swarmPill");
+      if (!pill) return;
+      const role = !this.assignment
+        ? "JOINING"
+        : this.assignment.is_seed
+          ? "SEED"
+          : this.assignment.tier >= 3
+            ? "LEAF"
+            : "MESH";
+      const openPeers = this.openNeighborCount();
+      pill.textContent = `Swarm: ${role} • ${openPeers} P2P • ${this.verifiedChunks} ✓`;
+    }
+
+    async sendHeartbeat() {
+      if (!this.assignment) return;
+      try {
+        const r = await fetch(`/api/streams/${encodeURIComponent(channelInfo.channel)}/swarm/heartbeat`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            peer_id: this.peerId,
+            user_id: this.userId || null,
+            rtt_ms: this.stats.rtt_ms,
+            upload_kbps: this.stats.upload_kbps,
+            stats: this.stats,
+          }),
+        });
+        if (r.ok) {
+          this.assignment = await r.json();
+          this.updateHud();
+        }
+      } catch {}
+    }
+  }
 
   async function pollMetrics() {
     try {
