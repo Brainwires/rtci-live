@@ -20,6 +20,12 @@ struct Cli {
     /// Shared UDP port for WebRTC chat/mod DataChannels (0 = ephemeral).
     #[arg(long, env = "RTCI_LIVE_DC_UDP", default_value = "127.0.0.1:0")]
     dc_udp: SocketAddr,
+    /// Optional RTMP 1.0 TCP ingest listen address (e.g. 127.0.0.1:1935).
+    #[arg(long, env = "RTCI_LIVE_RTMP", default_value = "127.0.0.1:1935")]
+    rtmp_addr: Option<SocketAddr>,
+    /// Optional SRT UDP ingest listen address (e.g. 127.0.0.1:9000).
+    #[arg(long, env = "RTCI_LIVE_SRT", default_value = "127.0.0.1:9000")]
+    srt_addr: Option<SocketAddr>,
     /// Public channel slug (used in /whep/<channel>, /ws/chat/<channel>, /api/streams/<channel>/swarm).
     #[arg(long, env = "RTCI_LIVE_CHANNEL", default_value = "live")]
     channel: String,
@@ -52,6 +58,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         http_addr: cli.http,
         udp_addr: cli.udp,
         dc_udp_addr: cli.dc_udp,
+        rtmp_addr: cli.rtmp_addr,
+        srt_addr: cli.srt_addr,
         channel: cli.channel,
         stream_key: cli.stream_key,
         admin_token: cli.admin_token,
@@ -74,6 +82,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.stream_key,
         config.stream_key
     );
+    if let Some(rtmp) = state.rtmp_addr {
+        log::info!(
+            "  RTMP ingest : rtmp://{rtmp}/{} (Stream Key: {})",
+            config.channel,
+            config.stream_key
+        );
+    }
+    if let Some(srt) = state.srt_addr {
+        log::info!(
+            "  SRT ingest  : srt://{srt}?streamid=#!::r={}/{},m=publish",
+            config.channel,
+            config.stream_key
+        );
+    }
     log::info!(
         "  WHEP player : http://{bound_http}/whep/{}",
         config.channel

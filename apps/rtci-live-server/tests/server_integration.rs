@@ -18,6 +18,8 @@ async fn test_app() -> axum::Router {
         http_addr: "127.0.0.1:0".parse().unwrap(),
         udp_addr: "127.0.0.1:0".parse().unwrap(),
         dc_udp_addr: "127.0.0.1:0".parse().unwrap(),
+        rtmp_addr: None,
+        srt_addr: None,
         channel: "live".to_owned(),
         stream_key: "secret-whip-key".to_owned(),
         admin_token: "secret-admin-token".to_owned(),
