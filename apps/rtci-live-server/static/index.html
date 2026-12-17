@@ -162,6 +162,22 @@
   .msg.highlighted { background: rgba(124,92,255,0.22); border-left: 3px solid var(--accent); }
   .msg.system { color: var(--accent-2); font-size: 12px; background: rgba(34,211,238,0.08); }
   .msg.error { color: #fca5a5; font-size: 12px; background: rgba(239,68,68,0.12); }
+  .clips-box {
+    display: none; padding: 8px 12px; border-bottom: 1px solid var(--border);
+    background: rgba(34,211,238,0.06); font-size: 12px; max-height: 140px; overflow-y: auto;
+  }
+  .clips-box.visible { display: block; }
+  .clip-item {
+    display: flex; justify-content: space-between; align-items: center; gap: 6px;
+    padding: 4px 0; border-bottom: 1px solid rgba(255,255,255,0.06);
+  }
+  .clip-item:last-child { border-bottom: none; }
+  .clip-dl-link {
+    color: var(--accent-2); text-decoration: none; font-weight: 600;
+    padding: 2px 6px; border-radius: 4px; border: 1px solid rgba(34,211,238,0.35);
+    font-size: 11px; white-space: nowrap;
+  }
+  .clip-dl-link:hover { background: rgba(34,211,238,0.18); }
   .badge {
     display: inline-block; font-size: 10px; font-weight: 700; padding: 1px 5px;
     border-radius: 4px; margin-right: 4px; vertical-align: middle; text-transform: uppercase;
@@ -239,7 +255,7 @@
 
       <section id="studioDrawer" class="studio-drawer">
         <div style="display:flex;justify-content:space-between;align-items:center;">
-          <strong>Broadcaster Studio (Browser WHIP &amp; OBS Helper)</strong>
+          <strong>Broadcaster Studio (WHIP, RTMP &amp; SRT Ingest)</strong>
           <span id="publishStatus" class="pill">Idle</span>
         </div>
         <div class="studio-grid">
@@ -249,6 +265,20 @@
               <div class="copy-row">
                 <input id="obsWhipUrl" readonly>
                 <button id="copyWhipBtn">Copy</button>
+              </div>
+            </div>
+            <div class="field">
+              <label>RTMP Server URL (OBS Studio -> Custom -> Server + Stream Key below)</label>
+              <div class="copy-row">
+                <input id="obsRtmpUrl" readonly>
+                <button id="copyRtmpBtn">Copy</button>
+              </div>
+            </div>
+            <div class="field">
+              <label>SRT Ingest URL (OBS Studio / FFmpeg -> Custom -> Server)</label>
+              <div class="copy-row">
+                <input id="obsSrtUrl" readonly>
+                <button id="copySrtBtn">Copy</button>
               </div>
             </div>
             <div class="field">
@@ -296,6 +326,7 @@
 
       <div class="pinned-box" id="pinnedBox"></div>
       <div class="poll-box" id="pollBox"></div>
+      <div class="clips-box" id="clipsBox"></div>
       <div class="chat-log" id="chatLog"></div>
 
       <div class="chat-input-bar">
@@ -349,7 +380,10 @@
         channelInfo = await r.json();
         updateObsUrl();
         if (channelInfo.snapshot && channelInfo.snapshot.metadata) {
-          applyMetadata(channelInfo.snapshot.metadata);
+          applyMetadata(channelInfo.snapshot.metadata, channelInfo.ingest_protocol);
+        }
+        if (Array.isArray(channelInfo.exported_clips) && channelInfo.exported_clips.length > 0) {
+          renderClipsList(channelInfo.exported_clips);
         }
       }
     } catch (e) {
@@ -365,20 +399,40 @@
 
   function updateObsUrl() {
     const key = $("streamKeyInput").value.trim() || "dev-stream-key";
+    const ch = channelInfo.channel || "live";
+    const host = location.hostname || "127.0.0.1";
     $("obsWhipUrl").value = `${location.origin}/whip/${key}`;
+
+    if (channelInfo.rtmp_addr) {
+      const rtmpPort = channelInfo.rtmp_addr.split(":").pop() || "1935";
+      $("obsRtmpUrl").value = `rtmp://${host}:${rtmpPort}/${ch}`;
+    } else {
+      $("obsRtmpUrl").value = `rtmp://${host}:1935/${ch} (disabled — pass --rtmp-addr)`;
+    }
+
+    if (channelInfo.srt_addr) {
+      const srtPort = channelInfo.srt_addr.split(":").pop() || "9000";
+      $("obsSrtUrl").value = `srt://${host}:${srtPort}?streamid=#!::r=${ch}/${key},m=publish`;
+    } else {
+      $("obsSrtUrl").value = `srt://${host}:9000?streamid=#!::r=${ch}/${key},m=publish (disabled — pass --srt-addr)`;
+    }
   }
   $("streamKeyInput").addEventListener("input", updateObsUrl);
   $("copyWhipBtn").onclick = () => navigator.clipboard?.writeText($("obsWhipUrl").value);
+  $("copyRtmpBtn").onclick = () => navigator.clipboard?.writeText($("obsRtmpUrl").value);
+  $("copySrtBtn").onclick = () => navigator.clipboard?.writeText($("obsSrtUrl").value);
   $("copyKeyBtn").onclick = () => navigator.clipboard?.writeText($("streamKeyInput").value);
   $("toggleStudioBtn").onclick = () => $("studioDrawer").classList.toggle("open");
 
-  function applyMetadata(meta) {
+  function applyMetadata(meta, ingestProtocol) {
     $("streamTitle").textContent = meta.title;
-    $("streamCategory").textContent = `${meta.category} • Channel /${meta.channel} • rtci 1.1 SFU + rtci-swarm`;
+    $("streamCategory").textContent = `${meta.category} • Channel /${meta.channel} • rtci 1.1 SFU + rtci-ingest + rtci-record + rtci-swarm`;
     $("viewersPill").textContent = `${meta.viewer_count} viewer${meta.viewer_count === 1 ? "" : "s"}`;
     $("liveDot").classList.toggle("live", !!meta.is_live);
     $("livePill").classList.toggle("live", !!meta.is_live);
-    $("livePill").textContent = meta.is_live ? "LIVE" : "OFFLINE";
+    $("livePill").textContent = meta.is_live
+      ? (ingestProtocol ? `LIVE (${ingestProtocol})` : "LIVE")
+      : "OFFLINE";
   }
 
   function applyModes(modes) {
@@ -555,7 +609,8 @@
         $("pointsLabel").textContent = `Channel Points: ${ev.balance}`;
         break;
       case "clip_created":
-        appendSystem(`Clip "${ev.title}" (${ev.duration_secs}s) bookmarked by ${ev.created_by}!`);
+        appendClipAnnouncement(ev);
+        refreshClipsList();
         break;
       case "announcement":
         appendSystem(`ANNOUNCEMENT (${ev.by}): ${ev.text}`);
@@ -640,6 +695,47 @@
     $("chatLog").scrollTop = $("chatLog").scrollHeight;
   }
 
+  function appendClipAnnouncement(clip) {
+    const div = document.createElement("div");
+    div.className = "msg system";
+    const id = encodeURIComponent(clip.id);
+    div.innerHTML = `Clip <strong>"${escapeHtml(clip.title)}"</strong> (${clip.duration_secs}s) by ${escapeHtml(clip.created_by)} — `
+      + `<a class="clip-dl-link" href="/api/clips/${id}/download?format=webm" download="clip-${id}.webm">Download (.webm)</a> `
+      + `<a class="clip-dl-link" href="/api/clips/${id}/download?format=fmp4" download="clip-${id}.mp4">Download (.mp4)</a>`;
+    $("chatLog").appendChild(div);
+    $("chatLog").scrollTop = $("chatLog").scrollHeight;
+  }
+
+  function renderClipsList(clips) {
+    const box = $("clipsBox");
+    if (!clips || clips.length === 0) {
+      box.classList.remove("visible");
+      box.innerHTML = "";
+      return;
+    }
+    box.classList.add("visible");
+    const items = clips.slice(-5).reverse().map(c => {
+      const kb = Math.max(1, Math.round((c.size_bytes || 0) / 1024));
+      return `<div class="clip-item">
+        <span>#${c.id} ${escapeHtml(c.title)} (${kb} KB)</span>
+        <span style="display:flex;gap:4px;">
+          <a class="clip-dl-link" href="${escapeHtml(c.download_url)}" download="clip-${c.id}.webm">.webm</a>
+          <a class="clip-dl-link" href="${escapeHtml(c.fmp4_download_url || `/api/clips/${c.id}/download?format=fmp4`)}" download="clip-${c.id}.mp4">.mp4</a>
+        </span>
+      </div>`;
+    }).join("");
+    box.innerHTML = `<div style="font-weight:700;margin-bottom:4px;">DVR Clips (rtci-record)</div>${items}`;
+  }
+
+  async function refreshClipsList() {
+    try {
+      const r = await fetch("/api/clips");
+      if (!r.ok) return;
+      const data = await r.json();
+      renderClipsList(data.clips || []);
+    } catch {}
+  }
+
   function appendError(text) {
     const div = document.createElement("div");
     div.className = "msg error";
@@ -676,9 +772,27 @@
   document.querySelectorAll(".react-btn").forEach(b => {
     b.onclick = () => sendWs({ type: "react", emote: b.dataset.emote });
   });
-  $("clipBtn").onclick = () => {
+  $("clipBtn").onclick = async () => {
     const pts = Math.round(($("remoteVideo").currentTime || 0) * 1000);
-    sendWs({ type: "create_clip", title: "Live Highlight", stream_pts_ms: pts, duration_secs: 30 });
+    try {
+      const r = await fetch("/api/clips", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: "Live Highlight",
+          stream_pts_ms: pts,
+          duration_secs: 30,
+          user_id: myUserId || "viewer",
+        }),
+      });
+      if (r.ok) {
+        await refreshClipsList();
+      } else {
+        sendWs({ type: "create_clip", title: "Live Highlight", stream_pts_ms: pts, duration_secs: 30 });
+      }
+    } catch {
+      sendWs({ type: "create_clip", title: "Live Highlight", stream_pts_ms: pts, duration_secs: 30 });
+    }
   };
 
   function spawnFloatingEmote(emote) {
@@ -1416,7 +1530,9 @@
       $("offloadPill").textContent = `P2P Offload: ${Math.round((m.p2p_offload_ratio || 0) * 100)}%`;
       $("liveDot").classList.toggle("live", !!m.is_live);
       $("livePill").classList.toggle("live", !!m.is_live);
-      $("livePill").textContent = m.is_live ? "LIVE" : "OFFLINE";
+      $("livePill").textContent = m.is_live
+        ? (m.ingest_protocol ? `LIVE (${m.ingest_protocol})` : "LIVE")
+        : "OFFLINE";
     } catch {}
   }
 

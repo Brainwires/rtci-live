@@ -13,10 +13,12 @@ use rtci_swarm::{MediaKind, OriginSigner, StreamId, SwarmTracker, TrackerConfig}
 use rtci_whip::Protocol;
 use rtci_whip::link::IceServer;
 use rtci_whip::server::Endpoint;
-use tokio::net::UdpSocket;
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::broadcast;
 
 use crate::dc_hub::DataChannelHub;
+use crate::dvr::{DvrConfig, DvrEngine};
+use crate::ingest::{IngestProtocol, IngestTracker, run_rtmp_listener, run_srt_listener};
 use crate::swarm_hub::{SwarmHub, hex_encode};
 
 /// Runtime configuration for `rtci-live-server`.
@@ -28,6 +30,10 @@ pub struct ServerConfig {
     pub udp_addr: SocketAddr,
     /// Shared UDP port for WebRTC `chat`/`mod` DataChannels (`rtci`).
     pub dc_udp_addr: SocketAddr,
+    /// Optional RTMP 1.0 TCP ingest listen address (e.g. `127.0.0.1:1935` or `127.0.0.1:0`).
+    pub rtmp_addr: Option<SocketAddr>,
+    /// Optional SRT UDP ingest listen address (e.g. `127.0.0.1:9000` or `127.0.0.1:0`).
+    pub srt_addr: Option<SocketAddr>,
     /// Public channel slug (e.g. `"live"`).
     pub channel: String,
     /// Streamer WHIP stream key & bearer token.
@@ -50,6 +56,8 @@ impl Default for ServerConfig {
             http_addr: "127.0.0.1:8080".parse().expect("valid addr"),
             udp_addr: "127.0.0.1:5000".parse().expect("valid addr"),
             dc_udp_addr: "127.0.0.1:0".parse().expect("valid addr"),
+            rtmp_addr: None,
+            srt_addr: None,
             channel: "live".to_owned(),
             stream_key: "dev-stream-key".to_owned(),
             admin_token: "dev-admin-token".to_owned(),
@@ -75,10 +83,16 @@ pub struct AppState {
     pub swarm_hub: Arc<Mutex<SwarmHub>>,
     pub origin_signer: Arc<OriginSigner>,
     pub dc_hub: Arc<Mutex<DataChannelHub>>,
+    pub dvr: Arc<Mutex<DvrEngine>>,
+    pub ingest: Arc<Mutex<IngestTracker>>,
     pub active_ws_viewers: Arc<AtomicU64>,
     pub stream_id: StreamId,
     pub media_udp_addr: SocketAddr,
     pub dc_udp_addr: SocketAddr,
+    pub rtmp_addr: Option<SocketAddr>,
+    pub srt_addr: Option<SocketAddr>,
+    rtmp_listener: Arc<Mutex<Option<TcpListener>>>,
+    srt_socket: Arc<Mutex<Option<UdpSocket>>>,
 }
 
 /// Helper to lock a mutex recovering gracefully on poison.
@@ -104,6 +118,22 @@ impl AppState {
 
         let dc_socket = UdpSocket::bind(config.dc_udp_addr).await?;
         let dc_udp_addr = dc_socket.local_addr()?;
+
+        let (rtmp_listener, rtmp_addr) = if let Some(addr) = config.rtmp_addr {
+            let listener = TcpListener::bind(addr).await?;
+            let bound = listener.local_addr()?;
+            (Some(listener), Some(bound))
+        } else {
+            (None, None)
+        };
+
+        let (srt_socket, srt_addr) = if let Some(addr) = config.srt_addr {
+            let socket = UdpSocket::bind(addr).await?;
+            let bound = socket.local_addr()?;
+            (Some(socket), Some(bound))
+        } else {
+            (None, None)
+        };
 
         let sfu = Arc::new(Mutex::new(Sfu::new(SfuConfig::new(media_udp_addr))));
         let driver = SfuDriver::new(runtime.clone(), media_socket, sfu.clone());
@@ -159,10 +189,16 @@ impl AppState {
             swarm_hub: Arc::new(Mutex::new(SwarmHub::new())),
             origin_signer: Arc::new(OriginSigner::generate()),
             dc_hub: Arc::new(Mutex::new(DataChannelHub::new(dc_udp_addr))),
+            dvr: Arc::new(Mutex::new(DvrEngine::new(DvrConfig::default()))),
+            ingest: Arc::new(Mutex::new(IngestTracker::new())),
             active_ws_viewers: Arc::new(AtomicU64::new(0)),
             stream_id,
             media_udp_addr,
             dc_udp_addr,
+            rtmp_addr,
+            srt_addr,
+            rtmp_listener: Arc::new(Mutex::new(rtmp_listener)),
+            srt_socket: Arc::new(Mutex::new(srt_socket)),
         };
 
         Ok((state, driver, dc_socket))
@@ -197,8 +233,24 @@ impl AppState {
         Ok((chunk, delivered, seed_names))
     }
 
+    /// Returns the currently active ingest protocol (`WHIP`, `RTMP`, or `SRT`), if live.
+    pub fn active_ingest_protocol(&self) -> Option<IngestProtocol> {
+        if lock_unpoison(&self.sfu).publisher().is_some() {
+            return Some(IngestProtocol::Whip);
+        }
+        lock_unpoison(&self.ingest).active_non_whip_protocol()
+    }
+
     /// Broadcasts a [`ServerEvent`] to all WebSocket and WebRTC DataChannel clients.
+    ///
+    /// When `event` is [`ServerEvent::ClipCreated`], the live DVR ring exports the real
+    /// WebM and fMP4 clip files before broadcasting so download URLs are immediately ready.
     pub fn broadcast_event(&self, event: &ServerEvent) {
+        if let ServerEvent::ClipCreated(marker) = event
+            && let Err(e) = lock_unpoison(&self.dvr).capture_clip(marker)
+        {
+            log::warn!("failed to capture DVR clip {}: {e}", marker.id);
+        }
         if let Ok(json) = serde_json::to_string(event) {
             let _ = self.chat_tx.send(json.clone());
             let now = self.runtime.now();
@@ -208,13 +260,15 @@ impl AppState {
 
     /// Recomputes live publisher and viewer counts and broadcasts metadata updates if changed.
     pub fn sync_stream_metadata(&self) {
-        let (is_live, whep_viewers) = {
+        let (whip_live, whep_viewers) = {
             let sfu = lock_unpoison(&self.sfu);
             (
                 sfu.publisher().is_some(),
                 sfu.subscriber_list().len() as u64,
             )
         };
+        let ingest_live = lock_unpoison(&self.ingest).is_ingest_live();
+        let is_live = whip_live || ingest_live;
         let ws_viewers = self.active_ws_viewers.load(Ordering::Relaxed);
         let dc_viewers = lock_unpoison(&self.dc_hub).peer_count() as u64;
         let swarm_viewers = lock_unpoison(&self.swarm)
@@ -318,7 +372,21 @@ impl AppState {
             }
         });
 
-        // 3. Periodic 5 Hz reaction burst flush & stale swarm peer eviction
+        // 3. RTMP 1.0 TCP & SRT UDP ingest listeners (rtci-ingest)
+        if let Some(listener) = lock_unpoison(&self.rtmp_listener).take() {
+            let rtmp_state = self.clone();
+            tokio::spawn(async move {
+                run_rtmp_listener(rtmp_state, listener).await;
+            });
+        }
+        if let Some(socket) = lock_unpoison(&self.srt_socket).take() {
+            let srt_state = self.clone();
+            tokio::spawn(async move {
+                run_srt_listener(srt_state, socket).await;
+            });
+        }
+
+        // 4. Periodic 5 Hz reaction burst flush & stale swarm peer eviction
         let bg_state = self.clone();
         tokio::spawn(async move {
             let mut reaction_tick = tokio::time::interval(Duration::from_millis(200));
@@ -333,16 +401,20 @@ impl AppState {
                     bg_state.broadcast_event(&ev);
                 }
 
-                // While a WHIP publisher is live and swarm peers are connected, periodically
-                // emit signed origin chunks to Tier-0 Seed peers so browsers exchange real
-                // verified media chunks over P2P RTCDataChannel("swarm").
+                // While a WHIP publisher is live, periodically emit signed origin chunks to
+                // Tier-0 Seed peers and mirror frames into the DVR ring if RTMP/SRT isn't
+                // actively feeding it.
                 if counter.is_multiple_of(2) {
-                    let is_live = lock_unpoison(&bg_state.sfu).publisher().is_some();
+                    let whip_live = lock_unpoison(&bg_state.sfu).publisher().is_some();
+                    let ingest_live = lock_unpoison(&bg_state.ingest).is_ingest_live();
                     let has_swarm_ws =
                         lock_unpoison(&bg_state.swarm_hub).connected_peer_count() > 0;
-                    if is_live && has_swarm_ws {
+                    if whip_live && has_swarm_ws {
                         let payload = format!("rtci-live-origin-chunk-ts-{now_ms}").into_bytes();
                         let _ = bg_state.emit_and_seed_origin_chunk(payload, MediaKind::Video);
+                    }
+                    if whip_live && !ingest_live {
+                        lock_unpoison(&bg_state.dvr).inject_synthetic_gop(1);
                     }
                 }
 

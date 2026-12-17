@@ -16,6 +16,8 @@ repository = "https://github.com/Brainwires/rtci-live"
 
 [workspace.dependencies]
 rtci = "1.1.0"
+rtci-ingest = "1.1.0"
+rtci-record = "1.1.0"
 rtci-sfu = { version = "1.1.0", features = ["whip", "driver"] }
 rtci-whip = "1.1.0"
 rtci-stream-driver = "1.1.0"

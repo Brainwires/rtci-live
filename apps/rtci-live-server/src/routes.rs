@@ -16,6 +16,8 @@ use rtci_swarm::{MediaKind, PeerCapabilities, PeerId, PeerStats, SwarmControl};
 use rtci_whip::server::{Endpoint, PatchKind, ServerRequest};
 use serde::{Deserialize, Serialize};
 
+use crate::dvr::{ClipFormat, ClipSummary, DvrStatus};
+use crate::ingest::IngestStatsSnapshot;
 use crate::state::{AppState, lock_unpoison, now_unix_ms};
 use crate::swarm_hub::SwarmWsOutbound;
 
@@ -54,6 +56,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/ws/chat/{channel}", get(ws_chat_upgrade))
         // Streamer admin / moderation REST API
         .route("/api/channel", get(get_channel_info))
+        .route("/api/clips", get(list_clips).post(create_clip_rest))
+        .route("/api/clips/{id}/download", get(download_clip))
+        .route("/api/dvr/status", get(get_dvr_status))
         .route("/api/mod/action", post(post_mod_action))
         .route("/api/mod/poll", post(post_mod_poll))
         .route("/api/mod/prediction", post(post_mod_prediction))
@@ -720,13 +725,25 @@ struct ChannelInfoResponse {
     ws_swarm_path: String,
     media_udp_addr: String,
     dc_udp_addr: String,
+    rtmp_addr: Option<String>,
+    srt_addr: Option<String>,
+    ingest_protocol: Option<&'static str>,
+    ingest_stats: IngestStatsSnapshot,
+    dvr: DvrStatus,
     snapshot: ServerEvent,
     automod_words: Vec<String>,
     clips: Vec<rtci_live_chat::ClipMarker>,
+    exported_clips: Vec<ClipSummary>,
 }
 
 async fn get_channel_info(State(app): State<AppState>) -> Json<ChannelInfoResponse> {
     let ch = &app.config.channel;
+    let ingest_protocol = app.active_ingest_protocol().map(|p| p.as_str());
+    let ingest_stats = lock_unpoison(&app.ingest).snapshot();
+    let (dvr_status, exported_clips) = {
+        let dvr = lock_unpoison(&app.dvr);
+        (dvr.status(), dvr.list_clips())
+    };
     let chat = lock_unpoison(&app.chat);
     Json(ChannelInfoResponse {
         channel: ch.clone(),
@@ -738,10 +755,158 @@ async fn get_channel_info(State(app): State<AppState>) -> Json<ChannelInfoRespon
         ws_swarm_path: format!("/ws/swarm/{ch}"),
         media_udp_addr: app.media_udp_addr.to_string(),
         dc_udp_addr: app.dc_udp_addr.to_string(),
+        rtmp_addr: app.rtmp_addr.map(|a| a.to_string()),
+        srt_addr: app.srt_addr.map(|a| a.to_string()),
+        ingest_protocol,
+        ingest_stats,
+        dvr: dvr_status,
         snapshot: chat.snapshot_for("owner"),
         automod_words: chat.automod_words(),
         clips: chat.clips().to_vec(),
+        exported_clips,
     })
+}
+
+#[derive(Serialize)]
+struct ClipsListResponse {
+    clips: Vec<ClipSummary>,
+    count: usize,
+}
+
+async fn list_clips(State(app): State<AppState>) -> Json<ClipsListResponse> {
+    let clips = lock_unpoison(&app.dvr).list_clips();
+    let count = clips.len();
+    Json(ClipsListResponse { clips, count })
+}
+
+#[derive(Deserialize, Default)]
+struct CreateClipReq {
+    title: Option<String>,
+    duration_secs: Option<u16>,
+    stream_pts_ms: Option<u64>,
+    user_id: Option<String>,
+}
+
+async fn create_clip_rest(
+    State(app): State<AppState>,
+    body: axum::body::Bytes,
+) -> Result<(StatusCode, Json<ClipSummary>), (StatusCode, String)> {
+    let req: CreateClipReq = serde_json::from_slice(&body).unwrap_or_default();
+    let user_id = req
+        .user_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "owner".to_owned());
+    let title = req
+        .title
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Live Highlight".to_owned());
+    let duration_secs = req.duration_secs.unwrap_or(30).clamp(5, 60);
+    let stream_pts_ms = req
+        .stream_pts_ms
+        .unwrap_or_else(|| lock_unpoison(&app.dvr).status().buffered_duration_ms);
+
+    let outcome = {
+        let mut chat = lock_unpoison(&app.chat);
+        let role = if user_id == "owner" {
+            Role::Owner
+        } else {
+            Role::Viewer
+        };
+        chat.ensure_user(&user_id, &user_id, role);
+        chat.handle_client_msg(
+            &user_id,
+            ClientMsg::CreateClip {
+                title,
+                stream_pts_ms,
+                duration_secs,
+            },
+            now_unix_ms(),
+        )
+    };
+
+    let mut created_id = None;
+    for ev in &outcome.broadcast {
+        if let ServerEvent::ClipCreated(marker) = ev {
+            created_id = Some(marker.id);
+        }
+        app.broadcast_event(ev);
+    }
+
+    let Some(clip_id) = created_id else {
+        let reason = outcome
+            .direct
+            .into_iter()
+            .find_map(|ev| match ev {
+                ServerEvent::Rejected { reason, .. } => Some(reason),
+                _ => None,
+            })
+            .unwrap_or_else(|| "failed to create clip".to_owned());
+        return Err((StatusCode::BAD_REQUEST, reason));
+    };
+
+    let summary = lock_unpoison(&app.dvr)
+        .get_clip_bytes(clip_id, ClipFormat::Webm)
+        .map(|(s, _)| s.clone())
+        .ok_or_else(|| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "exported clip missing from DVR store".to_owned(),
+            )
+        })?;
+
+    Ok((StatusCode::CREATED, Json(summary)))
+}
+
+#[derive(Deserialize, Default)]
+struct ClipDownloadQuery {
+    format: Option<String>,
+}
+
+async fn download_clip(
+    State(app): State<AppState>,
+    Path(id): Path<u64>,
+    Query(query): Query<ClipDownloadQuery>,
+) -> Response {
+    let format = match query.format.as_deref() {
+        None => ClipFormat::Webm,
+        Some(raw) => match ClipFormat::parse_query(raw) {
+            Some(f) => f,
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    "unsupported clip format (expected 'webm' or 'fmp4')",
+                )
+                    .into_response();
+            }
+        },
+    };
+
+    let payload = {
+        let dvr = lock_unpoison(&app.dvr);
+        dvr.get_clip_bytes(id, format)
+            .map(|(_, bytes)| bytes.to_vec())
+    };
+
+    let Some(bytes) = payload else {
+        return (StatusCode::NOT_FOUND, "clip not found").into_response();
+    };
+
+    let filename = format!("clip-{id}.{}", format.extension());
+    let disposition = format!("attachment; filename=\"{filename}\"");
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, format.content_type().to_owned()),
+            (header::CONTENT_DISPOSITION, disposition),
+            (header::CACHE_CONTROL, "no-store".to_owned()),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+async fn get_dvr_status(State(app): State<AppState>) -> Json<DvrStatus> {
+    Json(lock_unpoison(&app.dvr).status())
 }
 
 async fn post_mod_action(
@@ -865,15 +1030,23 @@ struct HealthResponse {
     channel: String,
     is_live: bool,
     viewer_count: u64,
+    ingest_protocol: Option<&'static str>,
+    dvr_buffered_frames: usize,
+    dvr_clips_count: usize,
 }
 
 async fn health(State(app): State<AppState>) -> Json<HealthResponse> {
     let meta = lock_unpoison(&app.chat).metadata().clone();
+    let ingest_protocol = app.active_ingest_protocol().map(|p| p.as_str());
+    let dvr = lock_unpoison(&app.dvr).status();
     Json(HealthResponse {
         status: "ok",
         channel: meta.channel,
         is_live: meta.is_live,
         viewer_count: meta.viewer_count,
+        ingest_protocol,
+        dvr_buffered_frames: dvr.buffered_frames,
+        dvr_clips_count: dvr.clips_count,
     })
 }
 
@@ -887,6 +1060,7 @@ struct LayerMetric {
 struct MetricsResponse {
     channel: String,
     is_live: bool,
+    ingest_protocol: Option<&'static str>,
     active_publishers: usize,
     whep_subscribers: usize,
     ws_viewers: u64,
@@ -894,13 +1068,15 @@ struct MetricsResponse {
     viewer_count: u64,
     layers: Vec<LayerMetric>,
     swarm: rtci_swarm::SwarmMetricsSnapshot,
+    ingest_stats: IngestStatsSnapshot,
+    dvr: DvrStatus,
     origin_egress_ratio: f64,
     p2p_offload_ratio: f64,
 }
 
 async fn get_metrics_json(State(app): State<AppState>) -> Json<MetricsResponse> {
     let now = app.runtime.now();
-    let (active_publishers, whep_subscribers, layers) = {
+    let (whip_publishers, whep_subscribers, layers) = {
         let mut sfu = lock_unpoison(&app.sfu);
         let pubs = usize::from(sfu.publisher().is_some());
         let subs = sfu.subscriber_list().len();
@@ -914,6 +1090,11 @@ async fn get_metrics_json(State(app): State<AppState>) -> Json<MetricsResponse> 
             .collect();
         (pubs, subs, ls)
     };
+    let ingest_protocol = app.active_ingest_protocol().map(|p| p.as_str());
+    let ingest_stats = lock_unpoison(&app.ingest).snapshot();
+    let active_publishers =
+        whip_publishers + ingest_stats.active_rtmp_sessions + ingest_stats.active_srt_sessions;
+    let dvr = lock_unpoison(&app.dvr).status();
     let swarm = lock_unpoison(&app.swarm).metrics(app.stream_id);
     let meta = lock_unpoison(&app.chat).metadata().clone();
     let dc_viewers = lock_unpoison(&app.dc_hub).peer_count();
@@ -928,6 +1109,7 @@ async fn get_metrics_json(State(app): State<AppState>) -> Json<MetricsResponse> 
     Json(MetricsResponse {
         channel: meta.channel,
         is_live: meta.is_live,
+        ingest_protocol,
         active_publishers,
         whep_subscribers,
         ws_viewers,
@@ -935,6 +1117,8 @@ async fn get_metrics_json(State(app): State<AppState>) -> Json<MetricsResponse> 
         viewer_count: meta.viewer_count,
         layers,
         swarm,
+        ingest_stats,
+        dvr,
         origin_egress_ratio,
         p2p_offload_ratio,
     })
