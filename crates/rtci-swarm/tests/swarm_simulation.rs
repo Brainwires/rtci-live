@@ -19,6 +19,7 @@ fn twenty_peer_swarm_delivers_100_percent_with_over_75_percent_origin_offload() 
         min_mesh_degree: 4,
         max_mesh_degree: 6,
         max_seed_peers: 3,
+        max_children: 8,
         peer_timeout_ms: 15_000,
         max_bad_reports: 2,
         stall_fallback_ms: 250,

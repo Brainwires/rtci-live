@@ -105,6 +105,10 @@ pub struct TrackerConfig {
     pub max_mesh_degree: usize,
     /// Maximum number of Tier-0 seed peers fed directly by Origin per stream (default: 4).
     pub max_seed_peers: usize,
+    /// Maximum number of downstream peers assigned to any single peer (including Tier-0
+    /// browser seeds) so high-scoring seeds are never overloaded (default: 8).
+    #[serde(default = "default_max_children")]
+    pub max_children: usize,
     /// Peer inactivity timeout in milliseconds before eviction (default: 15_000).
     pub peer_timeout_ms: u64,
     /// Independent bad-signature reports required to quarantine a peer (default: 2).
@@ -113,12 +117,17 @@ pub struct TrackerConfig {
     pub stall_fallback_ms: u64,
 }
 
+fn default_max_children() -> usize {
+    8
+}
+
 impl Default for TrackerConfig {
     fn default() -> Self {
         Self {
             min_mesh_degree: 4,
             max_mesh_degree: 6,
             max_seed_peers: 4,
+            max_children: default_max_children(),
             peer_timeout_ms: 15_000,
             max_bad_reports: 2,
             stall_fallback_ms: 250,
@@ -216,6 +225,78 @@ impl PeerRecord {
 #[derive(Debug, Default)]
 struct StreamSwarm {
     peers: BTreeMap<PeerId, PeerRecord>,
+    /// Currently assigned neighbors per peer.
+    assignments: BTreeMap<PeerId, Vec<PeerId>>,
+    /// Reverse adjacency index: `reverse_edges[target]` holds every peer currently
+    /// assigned `target` as a neighbor. Enables O(1) fanout load checks and O(K)
+    /// incremental updates on peer churn.
+    reverse_edges: BTreeMap<PeerId, BTreeSet<PeerId>>,
+}
+
+impl StreamSwarm {
+    fn set_peer_neighbors(&mut self, peer_id: &PeerId, new_neighbors: Vec<PeerId>) -> bool {
+        if let Some(prev) = self.assignments.get(peer_id)
+            && *prev == new_neighbors
+        {
+            return false;
+        }
+        if let Some(old_neighbors) = self
+            .assignments
+            .insert(peer_id.clone(), new_neighbors.clone())
+        {
+            for old in old_neighbors {
+                if let Some(rev) = self.reverse_edges.get_mut(&old) {
+                    rev.remove(peer_id);
+                    if rev.is_empty() {
+                        self.reverse_edges.remove(&old);
+                    }
+                }
+            }
+        }
+        for neighbor in new_neighbors {
+            self.reverse_edges
+                .entry(neighbor)
+                .or_default()
+                .insert(peer_id.clone());
+        }
+        true
+    }
+
+    /// Removes all outgoing and incoming assignment edges for `peer_id` and returns
+    /// every peer that previously had `peer_id` as an assigned neighbor.
+    fn remove_peer_edges(&mut self, peer_id: &PeerId) -> Vec<PeerId> {
+        if let Some(old_neighbors) = self.assignments.remove(peer_id) {
+            for old in old_neighbors {
+                if let Some(rev) = self.reverse_edges.get_mut(&old) {
+                    rev.remove(peer_id);
+                    if rev.is_empty() {
+                        self.reverse_edges.remove(&old);
+                    }
+                }
+            }
+        }
+        let dependents: Vec<PeerId> = self
+            .reverse_edges
+            .remove(peer_id)
+            .map(|set| set.into_iter().collect())
+            .unwrap_or_default();
+        for dep in &dependents {
+            if let Some(list) = self.assignments.get_mut(dep) {
+                list.retain(|id| id != peer_id);
+            }
+        }
+        dependents
+    }
+
+    fn child_count(&self, target: &PeerId) -> usize {
+        self.reverse_edges.get(target).map_or(0, BTreeSet::len)
+    }
+
+    fn child_count_excluding(&self, target: &PeerId, exclude: &PeerId) -> usize {
+        self.reverse_edges.get(target).map_or(0, |set| {
+            set.len().saturating_sub(usize::from(set.contains(exclude)))
+        })
+    }
 }
 
 /// Pure sans-I/O peer-mesh coordinator for P2P-assisted WebRTC live broadcasts.
@@ -247,6 +328,23 @@ impl SwarmTracker {
         caps: PeerCapabilities,
         now_ms: u64,
     ) -> SwarmAssignment {
+        let updates = self.register_peer_with_updates(stream_id, peer_id.clone(), caps, now_ms);
+        updates
+            .into_iter()
+            .find(|a| a.peer_id == peer_id)
+            .unwrap_or_else(|| self.build_assignment(stream_id, &peer_id))
+    }
+
+    /// Registers or refreshes `peer_id` in `stream_id` and returns incremental
+    /// [`SwarmAssignment`] updates ONLY for `peer_id` and any under-connected peers whose
+    /// neighbor set changed (never broadcasting to the entire room).
+    pub fn register_peer_with_updates(
+        &mut self,
+        stream_id: StreamId,
+        peer_id: PeerId,
+        caps: PeerCapabilities,
+        now_ms: u64,
+    ) -> Vec<SwarmAssignment> {
         let swarm = self.streams.entry(stream_id).or_default();
 
         let existing_seed = swarm.peers.get(&peer_id).is_some_and(|p| p.is_seed);
@@ -285,7 +383,50 @@ impl SwarmTracker {
         entry.tier = if entry.is_seed { 0 } else { tier };
         entry.last_seen_ms = now_ms;
 
-        self.build_assignment(stream_id, &peer_id)
+        let (self_assignment, _) = self.commit_peer_assignment(stream_id, &peer_id);
+        let mut updates = vec![self_assignment.clone()];
+
+        // Only refresh a bounded set of existing under-connected peers (e.g., during initial
+        // swarm bootstrap when peers have fewer than `min_mesh_degree` neighbors).
+        let mut underconnected: Vec<PeerId> = Vec::new();
+        if let Some(swarm) = self.streams.get(&stream_id) {
+            let min_deg = self.config.min_mesh_degree;
+            let budget = self.config.max_mesh_degree.max(1);
+
+            // Prefer our newly chosen neighbors if they are under-connected so peering is reciprocal.
+            for n in &self_assignment.neighbors {
+                if underconnected.len() >= budget {
+                    break;
+                }
+                let deg = swarm.assignments.get(&n.peer_id).map_or(0, Vec::len);
+                if deg < min_deg && !underconnected.contains(&n.peer_id) {
+                    underconnected.push(n.peer_id.clone());
+                }
+            }
+            if underconnected.len() < budget {
+                for (id, rec) in &swarm.peers {
+                    if underconnected.len() >= budget {
+                        break;
+                    }
+                    if *id == peer_id || rec.quarantined || rec.caps.nat == NatKind::RelayOnly {
+                        continue;
+                    }
+                    let deg = swarm.assignments.get(id).map_or(0, Vec::len);
+                    if deg < min_deg && !underconnected.contains(id) {
+                        underconnected.push(id.clone());
+                    }
+                }
+            }
+        }
+
+        for other in underconnected {
+            let (assignment, changed) = self.commit_peer_assignment(stream_id, &other);
+            if changed {
+                updates.push(assignment);
+            }
+        }
+
+        updates
     }
 
     /// Updates a peer's heartbeat timestamp, network hints, and chunk telemetry counters.
@@ -304,28 +445,76 @@ impl SwarmTracker {
         peer.caps.upload_kbps = upload_kbps;
         peer.stats = stats;
         peer.last_seen_ms = now_ms;
-        Some(self.build_assignment(stream_id, peer_id))
+        // Return the peer's current assignment if still healthy, or refresh if under-connected.
+        let needs_refresh = swarm
+            .assignments
+            .get(peer_id)
+            .is_none_or(|list| list.len() < self.config.min_mesh_degree);
+        if needs_refresh {
+            Some(self.commit_peer_assignment(stream_id, peer_id).0)
+        } else {
+            self.assignment_for(stream_id, peer_id)
+        }
     }
 
     /// Removes a peer from `stream_id` and promotes an eligible replacement seed if needed.
     pub fn remove_peer(&mut self, stream_id: StreamId, peer_id: &PeerId) -> bool {
+        self.remove_peer_with_updates(stream_id, peer_id).0
+    }
+
+    /// Removes `peer_id` from `stream_id`, promotes a replacement seed if needed, and returns
+    /// `(removed, affected_assignments)` containing updates ONLY for peers that depended on
+    /// `peer_id` or were promoted to Tier-0 Seed.
+    pub fn remove_peer_with_updates(
+        &mut self,
+        stream_id: StreamId,
+        peer_id: &PeerId,
+    ) -> (bool, Vec<SwarmAssignment>) {
         let Some(swarm) = self.streams.get_mut(&stream_id) else {
-            return false;
+            return (false, Vec::new());
         };
-        let removed = swarm.peers.remove(peer_id).is_some();
-        if removed {
-            self.rebalance_seeds(stream_id);
+        if swarm.peers.remove(peer_id).is_none() {
+            return (false, Vec::new());
         }
-        removed
+        let mut affected: BTreeSet<PeerId> = swarm.remove_peer_edges(peer_id).into_iter().collect();
+        let promoted = self.rebalance_seeds_returning_promoted(stream_id);
+        let promoted_set: BTreeSet<PeerId> = promoted.iter().cloned().collect();
+        affected.extend(promoted);
+
+        let mut updates = Vec::with_capacity(affected.len());
+        for pid in affected {
+            let exists = self
+                .streams
+                .get(&stream_id)
+                .is_some_and(|s| s.peers.contains_key(&pid));
+            if !exists {
+                continue;
+            }
+            let (assignment, changed) = self.commit_peer_assignment(stream_id, &pid);
+            if changed || promoted_set.contains(&pid) {
+                updates.push(assignment);
+            }
+        }
+        (true, updates)
     }
 
     /// Evicts all peers whose `last_seen_ms` is older than `peer_timeout_ms`.
     pub fn evict_stale(&mut self, now_ms: u64) -> Vec<(StreamId, PeerId)> {
+        self.evict_stale_with_updates(now_ms).0
+    }
+
+    /// Evicts stale peers across all streams and returns `(evicted, affected_assignments)`.
+    pub fn evict_stale_with_updates(
+        &mut self,
+        now_ms: u64,
+    ) -> (Vec<(StreamId, PeerId)>, Vec<SwarmAssignment>) {
         let timeout = self.config.peer_timeout_ms;
         let mut evicted = Vec::new();
+        let mut updates = Vec::new();
         let stream_ids: Vec<StreamId> = self.streams.keys().copied().collect();
 
         for sid in stream_ids {
+            let mut affected: BTreeSet<PeerId> = BTreeSet::new();
             let mut removed_any = false;
             if let Some(swarm) = self.streams.get_mut(&sid) {
                 let stale: Vec<PeerId> = swarm
@@ -336,15 +525,31 @@ impl SwarmTracker {
                     .collect();
                 for id in stale {
                     swarm.peers.remove(&id);
+                    affected.extend(swarm.remove_peer_edges(&id));
                     evicted.push((sid, id));
                     removed_any = true;
                 }
             }
             if removed_any {
-                self.rebalance_seeds(sid);
+                let promoted = self.rebalance_seeds_returning_promoted(sid);
+                let promoted_set: BTreeSet<PeerId> = promoted.iter().cloned().collect();
+                affected.extend(promoted);
+                for pid in affected {
+                    let exists = self
+                        .streams
+                        .get(&sid)
+                        .is_some_and(|s| s.peers.contains_key(&pid));
+                    if !exists {
+                        continue;
+                    }
+                    let (assignment, changed) = self.commit_peer_assignment(sid, &pid);
+                    if changed || promoted_set.contains(&pid) {
+                        updates.push(assignment);
+                    }
+                }
             }
         }
-        evicted
+        (evicted, updates)
     }
 
     /// Records a bad-signature chunk report against `suspect` from `reporter`.
@@ -357,27 +562,52 @@ impl SwarmTracker {
         reporter: &PeerId,
         suspect: &PeerId,
     ) -> bool {
+        self.report_bad_chunk_with_updates(stream_id, reporter, suspect)
+            .0
+    }
+
+    /// Records a bad-signature chunk report against `suspect` from `reporter` and, if
+    /// quarantined, returns `(true, affected_assignments)` containing updates ONLY for
+    /// `suspect`, peers that had `suspect` as a neighbor, and any newly promoted seed.
+    pub fn report_bad_chunk_with_updates(
+        &mut self,
+        stream_id: StreamId,
+        reporter: &PeerId,
+        suspect: &PeerId,
+    ) -> (bool, Vec<SwarmAssignment>) {
         if reporter == suspect {
-            return false;
+            return (false, Vec::new());
         }
         let Some(swarm) = self.streams.get_mut(&stream_id) else {
-            return false;
+            return (false, Vec::new());
         };
         let Some(peer) = swarm.peers.get_mut(suspect) else {
-            return false;
+            return (false, Vec::new());
         };
         peer.reporters.insert(reporter.clone());
-        let should_quarantine = peer.reporters.len() as u32 >= self.config.max_bad_reports;
-        if should_quarantine {
+        let newly_quarantined =
+            !peer.quarantined && peer.reporters.len() as u32 >= self.config.max_bad_reports;
+        if newly_quarantined {
             peer.quarantined = true;
             peer.is_seed = false;
             peer.tier = 4;
         }
         let is_quarantined = peer.quarantined;
-        if should_quarantine {
-            self.rebalance_seeds(stream_id);
+        if !newly_quarantined {
+            return (is_quarantined, Vec::new());
         }
-        is_quarantined
+
+        let mut affected: BTreeSet<PeerId> = swarm.remove_peer_edges(suspect).into_iter().collect();
+        let promoted = self.rebalance_seeds_returning_promoted(stream_id);
+        affected.extend(promoted);
+        affected.insert(suspect.clone());
+
+        let mut updates = Vec::with_capacity(affected.len());
+        for pid in affected {
+            let (assignment, _) = self.commit_peer_assignment(stream_id, &pid);
+            updates.push(assignment);
+        }
+        (is_quarantined, updates)
     }
 
     /// Returns whether `peer_id` is currently quarantined in `stream_id`.
@@ -388,11 +618,19 @@ impl SwarmTracker {
             .is_some_and(|p| p.quarantined)
     }
 
+    /// Returns how many downstream peers currently have `peer_id` assigned as a neighbor.
+    pub fn assigned_child_count(&self, stream_id: StreamId, peer_id: &PeerId) -> usize {
+        self.streams
+            .get(&stream_id)
+            .map_or(0, |s| s.child_count(peer_id))
+    }
+
     /// Deterministically selects up to `max_count` neighbors for `requester` in `stream_id`.
     ///
     /// Neighbors are scored by:
     /// - Same quality layer (`layer_id`)
-    /// - Tier preference (upstream seeds and low-tier relays first)
+    /// - Fanout load cap (`max_children`) so Tier-0 browser seeds and relays are never overloaded
+    /// - Tier preference with progressive load penalty
     /// - Locality bonus (same ASN, same region)
     /// - Upload capacity & NAT friendliness (non-metered, non-symmetric preferred)
     /// - Low RTT
@@ -415,34 +653,73 @@ impl SwarmTracker {
         }
 
         let cap = max_count.min(self.config.max_mesh_degree);
-        let mut candidates: Vec<(i64, u64, &PeerRecord)> = swarm
-            .peers
-            .values()
-            .filter(|c| {
-                c.peer_id != *requester
-                    && !c.quarantined
-                    && c.caps.nat != NatKind::RelayOnly
-                    && c.caps.layer_id == req.caps.layer_id
-            })
-            .map(|c| {
-                let score = score_candidate(req, c);
-                let spread = deterministic_spread(requester.as_str(), c.peer_id.as_str());
-                (score, spread, c)
-            })
-            .collect();
+        let max_children = self.config.max_children.max(1);
 
-        // Sort descending by score, then ascending by deterministic spread hash for even load
-        candidates.sort_by(|a, b| {
+        let mut candidates: Vec<(i64, u64, &PeerRecord)> = Vec::new();
+        let mut relay_overflow: Vec<(usize, i64, u64, &PeerRecord)> = Vec::new();
+
+        for c in swarm.peers.values() {
+            if c.peer_id == *requester
+                || c.quarantined
+                || c.caps.nat == NatKind::RelayOnly
+                || c.caps.layer_id != req.caps.layer_id
+            {
+                continue;
+            }
+            let load = swarm.child_count_excluding(&c.peer_id, requester);
+            let score = score_candidate(req, c, load);
+            let spread = deterministic_spread(requester.as_str(), c.peer_id.as_str());
+            if load < max_children {
+                candidates.push((score, spread, c));
+            } else if !c.is_seed {
+                // Hard-cap Tier-0 seeds at `max_children`; non-seed relays may serve as
+                // least-loaded overflow only if the swarm has fewer than `min_mesh_degree`
+                // non-full candidates.
+                relay_overflow.push((load, score, spread, c));
+            }
+        }
+
+        let cmp_cand = |a: &(i64, u64, &PeerRecord), b: &(i64, u64, &PeerRecord)| {
             b.0.cmp(&a.0)
                 .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| a.2.peer_id.cmp(&b.2.peer_id))
-        });
+        };
 
-        candidates
+        if candidates.len() > cap {
+            candidates.select_nth_unstable_by(cap, cmp_cand);
+            candidates.truncate(cap);
+        }
+        candidates.sort_by(cmp_cand);
+
+        let mut selected: Vec<PeerDescriptor> = candidates
             .into_iter()
             .take(cap)
             .map(|(_, _, c)| c.descriptor())
-            .collect()
+            .collect();
+
+        let min_target = self.config.min_mesh_degree.min(cap);
+        if selected.len() < min_target && !relay_overflow.is_empty() {
+            let need = min_target - selected.len();
+            let cmp_ovf = |a: &(usize, i64, u64, &PeerRecord),
+                           b: &(usize, i64, u64, &PeerRecord)| {
+                a.0.cmp(&b.0)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| a.3.peer_id.cmp(&b.3.peer_id))
+            };
+            if relay_overflow.len() > need {
+                relay_overflow.select_nth_unstable_by(need, cmp_ovf);
+                relay_overflow.truncate(need);
+            }
+            relay_overflow.sort_by(cmp_ovf);
+            selected.extend(
+                relay_overflow
+                    .into_iter()
+                    .map(|(_, _, _, c)| c.descriptor()),
+            );
+        }
+
+        selected
     }
 
     /// Returns `true` when a peer stall duration exceeds the configured origin fallback threshold.
@@ -466,8 +743,25 @@ impl SwarmTracker {
     /// Returns the current [`SwarmAssignment`] for `peer_id` in `stream_id`, if registered.
     pub fn assignment_for(&self, stream_id: StreamId, peer_id: &PeerId) -> Option<SwarmAssignment> {
         let swarm = self.streams.get(&stream_id)?;
-        if !swarm.peers.contains_key(peer_id) {
-            return None;
+        let peer = swarm.peers.get(peer_id)?;
+        if let Some(assigned_ids) = swarm.assignments.get(peer_id) {
+            let neighbors: Vec<PeerDescriptor> = assigned_ids
+                .iter()
+                .filter_map(|id| swarm.peers.get(id))
+                .filter(|p| !p.quarantined)
+                .map(PeerRecord::descriptor)
+                .collect();
+            let origin_fallback =
+                peer.is_seed || peer.caps.nat == NatKind::RelayOnly || neighbors.is_empty();
+            return Some(SwarmAssignment {
+                peer_id: peer_id.clone(),
+                stream_id,
+                is_seed: peer.is_seed,
+                tier: peer.tier,
+                neighbors,
+                origin_fallback,
+                stall_fallback_ms: self.config.stall_fallback_ms,
+            });
         }
         Some(self.build_assignment(stream_id, peer_id))
     }
@@ -499,6 +793,48 @@ impl SwarmTracker {
         aggregate_metrics(iter)
     }
 
+    fn commit_peer_assignment(
+        &mut self,
+        stream_id: StreamId,
+        peer_id: &PeerId,
+    ) -> (SwarmAssignment, bool) {
+        let neighbors = self.select_peers(stream_id, peer_id, self.config.max_mesh_degree);
+        let neighbor_ids: Vec<PeerId> = neighbors.iter().map(|n| n.peer_id.clone()).collect();
+        let swarm = self.streams.get_mut(&stream_id).expect("stream exists");
+        let changed = swarm.set_peer_neighbors(peer_id, neighbor_ids);
+
+        let peer = swarm.peers.get_mut(peer_id).expect("peer exists");
+        let prev_tier = peer.tier;
+        if peer.quarantined {
+            peer.tier = 4;
+        } else if peer.is_seed {
+            peer.tier = 0;
+        } else if peer.caps.metered || peer.caps.nat == NatKind::RelayOnly {
+            peer.tier = 3;
+        } else {
+            let min_neighbor_tier = neighbors.iter().map(|n| n.tier).min();
+            peer.tier = match min_neighbor_tier {
+                Some(0) => 1,
+                Some(t) => t.saturating_add(1).min(2),
+                None => 1,
+            };
+        }
+        let tier_changed = peer.tier != prev_tier;
+
+        let origin_fallback =
+            peer.is_seed || peer.caps.nat == NatKind::RelayOnly || neighbors.is_empty();
+        let assignment = SwarmAssignment {
+            peer_id: peer_id.clone(),
+            stream_id,
+            is_seed: peer.is_seed,
+            tier: peer.tier,
+            neighbors,
+            origin_fallback,
+            stall_fallback_ms: self.config.stall_fallback_ms,
+        };
+        (assignment, changed || tier_changed)
+    }
+
     fn build_assignment(&self, stream_id: StreamId, peer_id: &PeerId) -> SwarmAssignment {
         let peer = &self.streams[&stream_id].peers[peer_id];
         let neighbors = self.select_peers(stream_id, peer_id, self.config.max_mesh_degree);
@@ -515,9 +851,9 @@ impl SwarmTracker {
         }
     }
 
-    fn rebalance_seeds(&mut self, stream_id: StreamId) {
+    fn rebalance_seeds_returning_promoted(&mut self, stream_id: StreamId) -> Vec<PeerId> {
         let Some(swarm) = self.streams.get_mut(&stream_id) else {
-            return;
+            return Vec::new();
         };
         let current_seeds = swarm
             .peers
@@ -525,7 +861,7 @@ impl SwarmTracker {
             .filter(|p| p.is_seed && !p.quarantined)
             .count();
         if current_seeds >= self.config.max_seed_peers {
-            return;
+            return Vec::new();
         }
         let needed = self.config.max_seed_peers - current_seeds;
         let mut eligible: Vec<(u32, u16, PeerId)> = swarm
@@ -540,24 +876,29 @@ impl SwarmTracker {
                 .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| a.2.cmp(&b.2))
         });
+        let mut promoted = Vec::new();
         for (_, _, id) in eligible.into_iter().take(needed) {
             if let Some(p) = swarm.peers.get_mut(&id) {
                 p.is_seed = true;
                 p.tier = 0;
+                promoted.push(id);
             }
         }
+        promoted
     }
 }
 
-fn score_candidate(req: &PeerRecord, cand: &PeerRecord) -> i64 {
+fn score_candidate(req: &PeerRecord, cand: &PeerRecord, current_load: usize) -> i64 {
     let mut score: i64 = 0;
 
-    // Strongly prefer upstream seeds and low-tier relays
+    // Prefer upstream seeds and low-tier relays, tempered by progressive load penalty
+    // so fanout spreads evenly across seeds and cascades into Tier-1/Tier-2 relays.
     if cand.is_seed {
-        score += 500;
+        score += 360;
     } else {
         score += (4 - i64::from(cand.tier.min(4))) * 60;
     }
+    score -= (current_load as i64) * 75;
 
     // Locality bonuses (RFC 7285 ALTO-inspired)
     if req.caps.asn.is_some() && req.caps.asn == cand.caps.asn {
@@ -633,6 +974,7 @@ mod tests {
             min_mesh_degree: 4,
             max_mesh_degree: 5,
             max_seed_peers: 2,
+            max_children: 8,
             peer_timeout_ms: 10_000,
             max_bad_reports: 2,
             stall_fallback_ms: 250,
@@ -700,5 +1042,114 @@ mod tests {
         // Evict stale after timeout
         let evicted = tracker.evict_stale(20_000);
         assert_eq!(evicted.len(), 4);
+    }
+
+    #[test]
+    fn tier0_seed_fanout_is_capped_by_max_children() {
+        let mut tracker = SwarmTracker::new(TrackerConfig {
+            min_mesh_degree: 4,
+            max_mesh_degree: 6,
+            max_seed_peers: 4,
+            max_children: 8,
+            peer_timeout_ms: 15_000,
+            max_bad_reports: 2,
+            stall_fallback_ms: 250,
+        });
+        let stream = StreamId::from_name("fanout-cap");
+
+        for i in 0..120usize {
+            tracker.register_peer(
+                stream,
+                PeerId::new(format!("viewer-{i:03}")),
+                PeerCapabilities {
+                    rtt_ms: 20,
+                    upload_kbps: 20_000,
+                    nat: NatKind::Public,
+                    asn: Some(64512),
+                    region: Some("us-east".into()),
+                    metered: false,
+                    layer_id: 1,
+                },
+                1_000,
+            );
+        }
+
+        let seeds = tracker.seed_peer_ids(stream);
+        assert_eq!(seeds.len(), 4);
+        for seed in &seeds {
+            let children = tracker.assigned_child_count(stream, seed);
+            assert!(
+                children <= 8,
+                "Tier-0 seed {seed:?} exceeded max_children=8 with {children} assigned children"
+            );
+        }
+        // Later peers should have been placed in Tier-2 relays instead of piling on Tier-0 seeds
+        let late = tracker
+            .assignment_for(stream, &PeerId::from("viewer-119"))
+            .expect("late peer assignment");
+        assert!(!late.is_seed);
+        assert!(late.neighbors.len() >= 4);
+        assert!(
+            late.neighbors.iter().all(|n| !seeds.contains(&n.peer_id)),
+            "saturated Tier-0 seeds should not be assigned to late viewers"
+        );
+    }
+
+    #[test]
+    fn incremental_updates_only_notify_affected_peers() {
+        let mut tracker = SwarmTracker::new(TrackerConfig {
+            min_mesh_degree: 4,
+            max_mesh_degree: 6,
+            max_seed_peers: 4,
+            max_children: 8,
+            peer_timeout_ms: 15_000,
+            max_bad_reports: 2,
+            stall_fallback_ms: 250,
+        });
+        let stream = StreamId::from_name("incremental-swarm");
+
+        for i in 0..80usize {
+            tracker.register_peer(
+                stream,
+                PeerId::new(format!("p-{i:03}")),
+                PeerCapabilities::default(),
+                1_000,
+            );
+        }
+
+        // Joining a new peer in an established 80-peer swarm must ONLY update itself
+        // (and at most a small bounded number of under-connected peers, never all 80).
+        let join_updates = tracker.register_peer_with_updates(
+            stream,
+            PeerId::from("p-080"),
+            PeerCapabilities::default(),
+            2_000,
+        );
+        assert!(
+            join_updates.iter().any(|u| u.peer_id.as_str() == "p-080"),
+            "joining peer must receive its own assignment"
+        );
+        assert!(
+            join_updates.len() <= 7,
+            "expected O(1) incremental updates on join, got {} for 80-peer swarm",
+            join_updates.len()
+        );
+
+        // Removing a peer must ONLY update peers that depended on it (at most max_children + promoted).
+        let (removed, leave_updates) =
+            tracker.remove_peer_with_updates(stream, &PeerId::from("p-000"));
+        assert!(removed);
+        assert!(
+            leave_updates.len() <= 10,
+            "expected O(max_children) incremental updates on leave, got {} for 80-peer swarm",
+            leave_updates.len()
+        );
+        // No surviving peer should still reference removed peer p-000
+        for upd in &leave_updates {
+            assert!(
+                upd.neighbors.iter().all(|n| n.peer_id.as_str() != "p-000"),
+                "updated assignment still references removed peer"
+            );
+        }
     }
 }

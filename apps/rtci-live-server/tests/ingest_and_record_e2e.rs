@@ -21,6 +21,10 @@ use hyper::body::Bytes as HyperBytes;
 use hyper::client::conn::http1;
 use hyper::{Method, Request, StatusCode, header};
 use hyper_util::rt::TokioIo;
+use rtci::peer_connection::RTCPeerConnectionBuilder;
+use rtci::peer_connection::configuration::media_engine::MediaEngine;
+use rtci::rtp_transceiver::rtp_sender::RtpCodecKind;
+use rtci::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
 use rtci_ingest::mpegts::{STREAM_TYPE_H264, TS_PACKET_SIZE};
 use rtci_ingest::rtmp::{
     Amf0Value, DEFAULT_CHUNK_SIZE, HANDSHAKE_BLOCK_SIZE, RTMP_VERSION, encode_amf0,
@@ -397,6 +401,25 @@ fn assert_valid_fmp4(bytes: &[u8]) {
     assert!(bytes.windows(4).any(|w| w == b"mdat"), "missing mdat box");
 }
 
+fn make_whep_offer_sdp() -> String {
+    let now = std::time::Instant::now();
+    let mut media_engine = MediaEngine::default();
+    media_engine.register_default_codecs().unwrap();
+    let mut pc = RTCPeerConnectionBuilder::new()
+        .with_media_engine(media_engine)
+        .build(now)
+        .unwrap();
+    let mut recv_only = RTCRtpTransceiverInit::default();
+    recv_only.direction = RTCRtpTransceiverDirection::Recvonly;
+    pc.add_transceiver_from_kind(RtpCodecKind::Video, Some(recv_only.clone()))
+        .unwrap();
+    pc.add_transceiver_from_kind(RtpCodecKind::Audio, Some(recv_only))
+        .unwrap();
+    let offer = pc.create_offer(None).unwrap();
+    pc.set_local_description(now, offer).unwrap();
+    pc.local_description().unwrap().sdp
+}
+
 #[tokio::test]
 async fn rtmp_ingest_auth_media_dvr_and_clip_download_e2e() {
     let server = spawn_ingest_server().await;
@@ -555,11 +578,35 @@ async fn rtmp_ingest_auth_media_dvr_and_clip_download_e2e() {
     assert_eq!(channel["ingest_protocol"], "RTMP");
     assert_eq!(channel["rtmp_addr"], server.rtmp_addr.to_string());
     assert_eq!(channel["srt_addr"], server.srt_addr.to_string());
+    let rtmp_pkts = channel["ingest_stats"]["rtmp_packets_received"]
+        .as_u64()
+        .unwrap();
+    let swarm_chunks = channel["ingest_stats"]["swarm_chunks_emitted"]
+        .as_u64()
+        .unwrap();
     assert!(
-        channel["ingest_stats"]["swarm_chunks_emitted"]
-            .as_u64()
+        swarm_chunks >= 1 && swarm_chunks < rtmp_pkts,
+        "expected GOP/chunk-batched signing (1 <= chunks < packets), got chunks={swarm_chunks}, pkts={rtmp_pkts}"
+    );
+
+    // WHEP viewers must be able to subscribe to an active RTMP stream without getting 409 NotLive!
+    let (whep_status, _, whep_answer) = http_request(
+        server.http_addr,
+        Method::POST,
+        "/whep/live",
+        &[("content-type", "application/sdp")],
+        make_whep_offer_sdp().into_bytes(),
+    )
+    .await;
+    assert_eq!(
+        whep_status,
+        StatusCode::CREATED,
+        "WHEP subscribe during RTMP ingest must return 201 Created, not 409 NotLive"
+    );
+    assert!(
+        std::str::from_utf8(&whep_answer)
             .unwrap()
-            >= 5
+            .starts_with("v=0")
     );
 
     // 3. Create a clip via POST /api/clips and verify real WebM & fMP4 downloads!
@@ -877,15 +924,43 @@ async fn srt_mpegts_ingest_and_clip_export_e2e() {
     let mut dvr = Value::Null;
     for _ in 0..30 {
         dvr = get_json(server.http_addr, "/api/dvr/status").await;
-        if dvr["total_video_frames"].as_u64().unwrap_or(0) >= 3 {
+        if dvr["total_video_frames"].as_u64().unwrap_or(0) >= 1 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert_eq!(dvr["recording"], true);
     assert!(
-        dvr["total_video_frames"].as_u64().unwrap() >= 3,
-        "expected >= 3 H.264 RTP packets (SPS+PPS+IDR) from SRT MPEG-TS: {dvr}"
+        dvr["total_video_frames"].as_u64().unwrap() >= 1,
+        "expected >= 1 reassembled H.264 Access Unit (SPS+PPS+IDR) from SRT MPEG-TS: {dvr}"
+    );
+    let srt_ch = get_json(server.http_addr, "/api/channel").await;
+    assert!(
+        srt_ch["ingest_stats"]["srt_packets_received"]
+            .as_u64()
+            .unwrap()
+            >= 3,
+        "expected >= 3 raw SRT H.264 RTP packets reassembled into Access Units"
+    );
+
+    // WHEP viewers must be able to subscribe to an active SRT stream without getting 409 NotLive!
+    let (whep_status, _, whep_answer) = http_request(
+        server.http_addr,
+        Method::POST,
+        "/whep/live",
+        &[("content-type", "application/sdp")],
+        make_whep_offer_sdp().into_bytes(),
+    )
+    .await;
+    assert_eq!(
+        whep_status,
+        StatusCode::CREATED,
+        "WHEP subscribe during SRT ingest must return 201 Created, not 409 NotLive"
+    );
+    assert!(
+        std::str::from_utf8(&whep_answer)
+            .unwrap()
+            .starts_with("v=0")
     );
 
     // Export clip from the SRT DVR buffer and validate both WebM and fMP4.

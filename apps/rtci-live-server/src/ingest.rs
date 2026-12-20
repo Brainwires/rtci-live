@@ -1,25 +1,26 @@
 //! RTMP 1.0 (TCP) and SRT + MPEG-TS (UDP) broadcast ingest listeners built on `rtci-ingest`.
 //!
 //! Each listener runs the sans-I/O protocol engine (`RtmpIngest` or `SrtIngest`), verifies the
-//! publisher's stream key against `ServerConfig::stream_key`, demuxes incoming media into WebRTC
-//! RTP packets, feeds live encoded frames into [`crate::dvr::DvrEngine`], and emits Ed25519-signed
-//! [`rtci_swarm::Chunk`]s into the P2P swarm hub.
+//! publisher's stream key against `ServerConfig::stream_key`, forwards demuxed RTP into the
+//! live SFU publisher path so WHEP viewers can watch immediately without `409 NotLive`,
+//! reassembles RTP packets into complete Access Units for [`crate::dvr::DvrEngine`], and
+//! signs GOP/chunk-batched [`rtci_swarm::Chunk`]s with real RTP-derived timestamps.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use bytes::{BufMut, BytesMut};
-use rtci_ingest::h264::{NALU_TYPE_FU_A, NALU_TYPE_IDR, NALU_TYPE_SPS};
 use rtci_ingest::rtmp::{Amf0Value, RtmpIngest, encode_amf0};
 use rtci_ingest::srt::{SrtIngest, SrtState};
 use rtci_ingest::{IngestCodec, IngestEvent, IngestTrack};
-use rtci_record::VideoCodec;
-use rtci_swarm::MediaKind;
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
+use crate::media_pipeline::{
+    AssembledFrame, GopChunkAccumulator, MediaCodec, MediaFrameAssembler, ReadySwarmChunk,
+};
 use crate::state::{AppState, lock_unpoison};
 
 /// Active broadcast ingest protocol.
@@ -159,8 +160,8 @@ impl IngestTracker {
         }
     }
 
-    fn on_swarm_chunk(&mut self) {
-        self.swarm_chunks_emitted = self.swarm_chunks_emitted.saturating_add(1);
+    fn on_swarm_chunks(&mut self, count: u64) {
+        self.swarm_chunks_emitted = self.swarm_chunks_emitted.saturating_add(count);
     }
 }
 
@@ -185,8 +186,9 @@ pub async fn run_rtmp_listener(app: AppState, listener: TcpListener) {
 async fn handle_rtmp_connection(app: AppState, mut stream: TcpStream, peer_addr: SocketAddr) {
     let mut rtmp = RtmpIngest::new();
     let mut tracks: HashMap<u8, IngestTrack> = HashMap::new();
+    let mut assembler = MediaFrameAssembler::new();
+    let mut chunker = GopChunkAccumulator::default();
     let mut authorized = false;
-    let mut saw_video_packet = false;
     let mut buf = vec![0u8; 16_384];
 
     'conn: loop {
@@ -208,6 +210,7 @@ async fn handle_rtmp_connection(app: AppState, mut stream: TcpStream, peer_addr:
         // `NetStream.Publish.Start` and are cleanly rejected.
         let mut rejected = false;
         let mut closed = false;
+        let mut had_rtp = false;
         while let Some(ev) = rtmp.poll_event() {
             match ev {
                 IngestEvent::StreamPublished {
@@ -218,6 +221,7 @@ async fn handle_rtmp_connection(app: AppState, mut stream: TcpStream, peer_addr:
                         if !authorized {
                             authorized = true;
                             lock_unpoison(&app.ingest).on_session_start(IngestProtocol::Rtmp);
+                            app.begin_external_ingest(IngestProtocol::Rtmp);
                             app.sync_stream_metadata();
                             log::info!(
                                 "RTMP publisher authorized from {peer_addr} (app={rtmp_app})"
@@ -228,6 +232,7 @@ async fn handle_rtmp_connection(app: AppState, mut stream: TcpStream, peer_addr:
                             "RTMP publisher rejected from {peer_addr}: invalid stream key '{stream_key}'"
                         );
                         lock_unpoison(&app.ingest).on_auth_rejected(IngestProtocol::Rtmp);
+                        app.invalidate_metrics_cache();
                         rejected = true;
                         break;
                     }
@@ -239,13 +244,15 @@ async fn handle_rtmp_connection(app: AppState, mut stream: TcpStream, peer_addr:
                 }
                 IngestEvent::RtpPacket { track_id, packet } => {
                     if authorized {
+                        had_rtp = true;
                         on_rtp_packet(
                             &app,
                             IngestProtocol::Rtmp,
                             &tracks,
                             track_id,
                             &packet,
-                            &mut saw_video_packet,
+                            &mut assembler,
+                            &mut chunker,
                         );
                     }
                 }
@@ -253,6 +260,10 @@ async fn handle_rtmp_connection(app: AppState, mut stream: TcpStream, peer_addr:
                     closed = true;
                 }
             }
+        }
+
+        if had_rtp {
+            app.sfu_notify.notify_one();
         }
 
         if rejected {
@@ -276,6 +287,8 @@ async fn handle_rtmp_connection(app: AppState, mut stream: TcpStream, peer_addr:
     }
 
     if authorized {
+        flush_ingest_pipeline(&app, &mut assembler, &mut chunker);
+        app.end_external_ingest(IngestProtocol::Rtmp);
         lock_unpoison(&app.ingest).on_session_end(IngestProtocol::Rtmp);
         app.sync_stream_metadata();
         log::info!("RTMP publisher disconnected from {peer_addr}");
@@ -285,8 +298,9 @@ async fn handle_rtmp_connection(app: AppState, mut stream: TcpStream, peer_addr:
 struct SrtPeerSession {
     ingest: SrtIngest,
     tracks: HashMap<u8, IngestTrack>,
+    assembler: MediaFrameAssembler,
+    chunker: GopChunkAccumulator,
     authorized: bool,
-    saw_video_packet: bool,
     last_seen: Instant,
 }
 
@@ -310,8 +324,9 @@ pub async fn run_srt_listener(app: AppState, socket: UdpSocket) {
                     SrtPeerSession {
                         ingest: SrtIngest::new().with_socket_id(id),
                         tracks: HashMap::new(),
+                        assembler: MediaFrameAssembler::new(),
+                        chunker: GopChunkAccumulator::default(),
                         authorized: false,
-                        saw_video_packet: false,
                         last_seen: now,
                     }
                 });
@@ -324,6 +339,7 @@ pub async fn run_srt_listener(app: AppState, socket: UdpSocket) {
 
                 let mut rejected = false;
                 let mut closed = false;
+                let mut had_rtp = false;
                 while let Some(ev) = session.ingest.poll_event() {
                     match ev {
                         IngestEvent::StreamPublished { app: srt_app, stream_key } => {
@@ -331,6 +347,7 @@ pub async fn run_srt_listener(app: AppState, socket: UdpSocket) {
                                 if !session.authorized {
                                     session.authorized = true;
                                     lock_unpoison(&app.ingest).on_session_start(IngestProtocol::Srt);
+                                    app.begin_external_ingest(IngestProtocol::Srt);
                                     app.sync_stream_metadata();
                                     log::info!("SRT publisher authorized from {peer_addr} (app={srt_app})");
                                 }
@@ -339,6 +356,7 @@ pub async fn run_srt_listener(app: AppState, socket: UdpSocket) {
                                     "SRT publisher rejected from {peer_addr}: invalid stream key '{stream_key}'"
                                 );
                                 lock_unpoison(&app.ingest).on_auth_rejected(IngestProtocol::Srt);
+                                app.invalidate_metrics_cache();
                                 rejected = true;
                                 break;
                             }
@@ -350,13 +368,15 @@ pub async fn run_srt_listener(app: AppState, socket: UdpSocket) {
                         }
                         IngestEvent::RtpPacket { track_id, packet } => {
                             if session.authorized {
+                                had_rtp = true;
                                 on_rtp_packet(
                                     &app,
                                     IngestProtocol::Srt,
                                     &session.tracks,
                                     track_id,
                                     &packet,
-                                    &mut session.saw_video_packet,
+                                    &mut session.assembler,
+                                    &mut session.chunker,
                                 );
                             }
                         }
@@ -364,6 +384,10 @@ pub async fn run_srt_listener(app: AppState, socket: UdpSocket) {
                             closed = true;
                         }
                     }
+                }
+
+                if had_rtp {
+                    app.sfu_notify.notify_one();
                 }
 
                 // If caller completed handshake without providing a Stream ID, reject unless
@@ -375,10 +399,12 @@ pub async fn run_srt_listener(app: AppState, socket: UdpSocket) {
                     if app.config.stream_key.is_empty() {
                         session.authorized = true;
                         lock_unpoison(&app.ingest).on_session_start(IngestProtocol::Srt);
+                        app.begin_external_ingest(IngestProtocol::Srt);
                         app.sync_stream_metadata();
                     } else {
                         log::warn!("SRT publisher rejected from {peer_addr}: missing SRT Stream ID");
                         lock_unpoison(&app.ingest).on_auth_rejected(IngestProtocol::Srt);
+                        app.invalidate_metrics_cache();
                         rejected = true;
                     }
                 }
@@ -388,6 +414,7 @@ pub async fn run_srt_listener(app: AppState, socket: UdpSocket) {
                     let was_auth = session.authorized;
                     peers.remove(&peer_addr);
                     if was_auth {
+                        app.end_external_ingest(IngestProtocol::Srt);
                         lock_unpoison(&app.ingest).on_session_end(IngestProtocol::Srt);
                         app.sync_stream_metadata();
                     }
@@ -398,14 +425,15 @@ pub async fn run_srt_listener(app: AppState, socket: UdpSocket) {
                     let _ = socket.send_to(&out, peer_addr).await;
                 }
 
-                if closed || session.ingest.state() == SrtState::Closed {
-                    let was_auth = session.authorized;
-                    peers.remove(&peer_addr);
-                    if was_auth {
-                        lock_unpoison(&app.ingest).on_session_end(IngestProtocol::Srt);
-                        app.sync_stream_metadata();
-                        log::info!("SRT publisher disconnected from {peer_addr}");
-                    }
+                if (closed || session.ingest.state() == SrtState::Closed)
+                    && let Some(mut s) = peers.remove(&peer_addr)
+                    && s.authorized
+                {
+                    flush_ingest_pipeline(&app, &mut s.assembler, &mut s.chunker);
+                    app.end_external_ingest(IngestProtocol::Srt);
+                    lock_unpoison(&app.ingest).on_session_end(IngestProtocol::Srt);
+                    app.sync_stream_metadata();
+                    log::info!("SRT publisher disconnected from {peer_addr}");
                 }
             }
             _ = sweep.tick() => {
@@ -415,9 +443,11 @@ pub async fn run_srt_listener(app: AppState, socket: UdpSocket) {
                     .filter_map(|(addr, s)| (s.last_seen < cutoff).then_some(*addr))
                     .collect();
                 for addr in stale {
-                    if let Some(s) = peers.remove(&addr)
+                    if let Some(mut s) = peers.remove(&addr)
                         && s.authorized
                     {
+                        flush_ingest_pipeline(&app, &mut s.assembler, &mut s.chunker);
+                        app.end_external_ingest(IngestProtocol::Srt);
                         lock_unpoison(&app.ingest).on_session_end(IngestProtocol::Srt);
                         app.sync_stream_metadata();
                     }
@@ -428,9 +458,11 @@ pub async fn run_srt_listener(app: AppState, socket: UdpSocket) {
 }
 
 fn on_track_discovered(app: &AppState, tracks: &mut HashMap<u8, IngestTrack>, track: IngestTrack) {
-    if let Some(vc) = map_ingest_video_codec(track.codec) {
+    let mc = MediaCodec::from_ingest(track.codec);
+    if let Some(vc) = mc.dvr_video_codec() {
         lock_unpoison(&app.dvr).set_video_codec(vc);
     }
+    lock_unpoison(&app.sfu).register_external_track(mc);
     tracks.insert(track.track_id, track);
 }
 
@@ -440,68 +472,99 @@ fn on_rtp_packet(
     tracks: &HashMap<u8, IngestTrack>,
     track_id: u8,
     packet: &rtci::rtp::packet::Packet,
-    saw_video_packet: &mut bool,
+    assembler: &mut MediaFrameAssembler,
+    chunker: &mut GopChunkAccumulator,
 ) {
-    let payload = packet.payload.as_ref();
-    if payload.is_empty() {
+    if packet.payload.is_empty() {
         return;
     }
 
-    let codec = tracks
+    let (ingest_codec, clock_rate) = tracks
         .get(&track_id)
-        .map(|t| t.codec)
-        .unwrap_or(IngestCodec::H264);
+        .map(|t| (t.codec, Some(t.clock_rate)))
+        .unwrap_or((IngestCodec::H264, Some(90_000)));
+    let codec = MediaCodec::from_ingest(ingest_codec);
 
     lock_unpoison(&app.ingest).on_packet(proto);
 
-    let media_kind = if codec.is_audio() {
-        // Feed audio frame into DVR (Opus directly; AAC also preserved as audio if needed).
-        if codec == IngestCodec::Opus {
-            lock_unpoison(&app.dvr).push_audio_rtp(packet.header.timestamp, payload);
-        }
-        MediaKind::Audio
-    } else {
-        let is_keyframe = detect_video_keyframe(codec, payload, !*saw_video_packet);
-        *saw_video_packet = true;
-        lock_unpoison(&app.dvr).push_video_rtp(packet.header.timestamp, is_keyframe, payload);
-        MediaKind::Video
-    };
+    // 1. Forward RTP directly into the live SFU so WHEP subscribers play RTMP/SRT streams!
+    let now = app.runtime.now();
+    lock_unpoison(&app.sfu).inject_external_rtp(now, codec, packet.clone());
 
-    if app
-        .emit_and_seed_origin_chunk(payload.to_vec(), media_kind)
-        .is_ok()
+    // 2. Reassemble RTP packets into complete Access Units (no broken FU-A fragments in DVR,
+    //    no SHA-256 + Ed25519 + 2 mutex locks on every single RTP packet!).
+    let frames = assembler.push_rtp(codec, clock_rate, packet);
+    if frames.is_empty() {
+        return;
+    }
+
+    let mut ready_chunks: Vec<ReadySwarmChunk> = Vec::new();
     {
-        lock_unpoison(&app.ingest).on_swarm_chunk();
+        let mut dvr = lock_unpoison(&app.dvr);
+        for frame in &frames {
+            push_assembled_frame_to_dvr(&mut dvr, frame);
+            ready_chunks.extend(chunker.push(frame));
+        }
+    }
+
+    emit_ready_swarm_chunks(app, &ready_chunks, true);
+}
+
+fn flush_ingest_pipeline(
+    app: &AppState,
+    assembler: &mut MediaFrameAssembler,
+    chunker: &mut GopChunkAccumulator,
+) {
+    let mut ready_chunks = Vec::new();
+    if let Some(frame) = assembler.flush_video() {
+        {
+            let mut dvr = lock_unpoison(&app.dvr);
+            push_assembled_frame_to_dvr(&mut dvr, &frame);
+        }
+        ready_chunks.extend(chunker.push(&frame));
+    }
+    if let Some(tail) = chunker.flush(true) {
+        ready_chunks.push(tail);
+    }
+    emit_ready_swarm_chunks(app, &ready_chunks, true);
+}
+
+pub(crate) fn push_assembled_frame_to_dvr(dvr: &mut crate::dvr::DvrEngine, frame: &AssembledFrame) {
+    if frame.codec.is_audio() {
+        if frame.codec == MediaCodec::Opus {
+            dvr.push_audio_rtp(frame.rtp_timestamp, &frame.payload);
+        }
+    } else {
+        if let Some(vc) = frame.codec.dvr_video_codec() {
+            dvr.set_video_codec(vc);
+        }
+        dvr.push_video_rtp(frame.rtp_timestamp, frame.is_keyframe, &frame.payload);
     }
 }
 
-fn map_ingest_video_codec(codec: IngestCodec) -> Option<VideoCodec> {
-    match codec {
-        IngestCodec::H264 => Some(VideoCodec::H264),
-        IngestCodec::H265 => Some(VideoCodec::H265),
-        IngestCodec::Vp8 => Some(VideoCodec::Vp8),
-        IngestCodec::Vp9 => Some(VideoCodec::Vp9),
-        IngestCodec::Av1 => Some(VideoCodec::Av1),
-        IngestCodec::Opus | IngestCodec::Aac => None,
+pub(crate) fn emit_ready_swarm_chunks(
+    app: &AppState,
+    chunks: &[ReadySwarmChunk],
+    count_in_ingest_stats: bool,
+) {
+    if chunks.is_empty() {
+        return;
     }
-}
-
-fn detect_video_keyframe(codec: IngestCodec, payload: &[u8], is_first: bool) -> bool {
-    if is_first {
-        return true;
-    }
-    if codec == IngestCodec::H264 && !payload.is_empty() {
-        let nal_type = payload[0] & 0x1F;
-        if nal_type == NALU_TYPE_IDR || nal_type == NALU_TYPE_SPS {
-            return true;
-        }
-        if nal_type == NALU_TYPE_FU_A && payload.len() >= 2 {
-            let start = (payload[1] & 0x80) != 0;
-            let inner_type = payload[1] & 0x1F;
-            return start && inner_type == NALU_TYPE_IDR;
+    let mut emitted_count = 0u64;
+    for chunk in chunks {
+        if let Ok((emitted, _)) = app.emit_and_seed_origin_chunk_with_meta(
+            chunk.payload.clone(),
+            chunk.kind,
+            chunk.pts_us,
+            chunk.is_keyframe,
+            chunk.end_of_gop,
+        ) {
+            emitted_count = emitted_count.saturating_add(emitted.len() as u64);
         }
     }
-    false
+    if count_in_ingest_stats && emitted_count > 0 {
+        lock_unpoison(&app.ingest).on_swarm_chunks(emitted_count);
+    }
 }
 
 /// Encodes a minimal RTMP FMT 0 chunk carrying AMF0 `onStatus` (`NetStream.Publish.BadName`).

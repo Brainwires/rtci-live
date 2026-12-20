@@ -463,6 +463,16 @@ async fn obs_style_whip_ingest_and_whep_playback_over_real_udp() {
         "expected >=3 forwarded Opus audio RTP packets on WHEP subscriber, got {sub_rx_audio_packets}"
     );
 
+    // 5b. Verify real WHIP video & audio frames were captured into DVR (no synthetic H264 placeholder!)
+    let (dvr_status, _, dvr_bytes) =
+        http_request(http_addr, Method::GET, "/api/dvr/status", &[], vec![]).await;
+    assert_eq!(dvr_status, StatusCode::OK);
+    let dvr_json: Value = serde_json::from_slice(&dvr_bytes).unwrap();
+    assert_eq!(dvr_json["recording"], true);
+    assert_eq!(dvr_json["video_codec"], "VP8");
+    assert!(dvr_json["total_video_frames"].as_u64().unwrap() >= 1);
+    assert!(dvr_json["total_audio_frames"].as_u64().unwrap() >= 1);
+
     // 6. Verify layer switching endpoint works on active WHEP session
     let sid = whep_session_id.expect("whep session id");
     let (layer_status, _, _) = http_request(
@@ -811,6 +821,64 @@ async fn swarm_ws_signaling_signed_chunks_and_p2p_offload_e2e() {
         "non-uploading peer bob should earn only 10 base watch points"
     );
     assert!(alice_points > bob_points);
+
+    // Verify PointsUpdated from alice's heartbeat is sent ONLY to alice (NOT broadcast to bob!)
+    let (hb3, _, _) = http_request(
+        http_addr,
+        Method::POST,
+        "/api/streams/live/swarm/heartbeat",
+        &[("Content-Type", "application/json")],
+        json!({
+            "peer_id": "seed-peer",
+            "user_id": "alice",
+            "rtt_ms": 12,
+            "upload_kbps": 25000,
+            "stats": {
+                "rtt_ms": 12,
+                "upload_kbps": 25000,
+                "p2p_chunks_rx": 0,
+                "origin_chunks_rx": 25,
+                "p2p_chunks_tx": 100,
+                "dropped_invalid": 0
+            }
+        })
+        .to_string()
+        .into_bytes(),
+    )
+    .await;
+    assert_eq!(hb3, StatusCode::OK);
+
+    let mut alice_got_points = false;
+    for _ in 0..5 {
+        if let Ok(Some(Ok(WsMessage::Text(t)))) =
+            tokio::time::timeout(Duration::from_millis(400), alice_chat.next()).await
+        {
+            let v: Value = serde_json::from_str(&t).unwrap();
+            if v["type"] == "points_updated" && v["user_id"] == "alice" {
+                alice_got_points = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        alice_got_points,
+        "alice must receive her own targeted points_updated event"
+    );
+
+    let mut bob_leaked_alice_points = false;
+    while let Ok(Some(Ok(WsMessage::Text(t)))) =
+        tokio::time::timeout(Duration::from_millis(150), bob_chat.next()).await
+    {
+        let v: Value = serde_json::from_str(&t).unwrap();
+        if v["type"] == "points_updated" && v["user_id"] == "alice" {
+            bob_leaked_alice_points = true;
+            break;
+        }
+    }
+    assert!(
+        !bob_leaked_alice_points,
+        "bob must NOT receive alice's points_updated event (no O(N^2) broadcast)"
+    );
 
     let _ = seed_ws.close(None).await;
     let _ = mesh_ws.close(None).await;
