@@ -18,8 +18,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::dvr::{ClipFormat, ClipSummary, DvrStatus};
 use crate::ingest::IngestStatsSnapshot;
-use crate::state::{AppState, lock_unpoison, now_unix_ms};
-use crate::swarm_hub::SwarmWsOutbound;
+use crate::state::{AppState, MetricsSnapshot, lock_unpoison, now_unix_ms};
+use crate::swarm_hub::{SWARM_WS_QUEUE_CAPACITY, SwarmWsOutbound};
+
+const CHAT_DIRECT_QUEUE_CAPACITY: usize = 64;
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
 
@@ -119,6 +121,8 @@ async fn dispatch_sfu_signal(app: AppState, role: SfuRole, request: Request) -> 
             };
             match created {
                 Ok(c) => {
+                    app.refresh_sfu_metrics();
+                    app.sfu_notify.notify_one();
                     app.sync_stream_metadata();
                     endpoint.created(&c.id, &c.answer, Some(&c.etag))
                 }
@@ -143,6 +147,8 @@ async fn dispatch_sfu_signal(app: AppState, role: SfuRole, request: Request) -> 
                     Err(resp) => resp,
                     Ok(PatchKind::Trickle) => {
                         sfu.trickle(now, &session, &fragment);
+                        drop(sfu);
+                        app.sfu_notify.notify_one();
                         endpoint.trickled()
                     }
                     Ok(PatchKind::Restart) => {
@@ -163,6 +169,8 @@ async fn dispatch_sfu_signal(app: AppState, role: SfuRole, request: Request) -> 
                 sfu.role(&session) == Some(role) && sfu.delete(now, &session)
             };
             if deleted {
+                app.refresh_sfu_metrics();
+                app.sfu_notify.notify_one();
                 app.sync_stream_metadata();
                 endpoint.deleted()
             } else {
@@ -189,6 +197,7 @@ async fn set_whep_layer(
     let now = app.runtime.now();
     let found = lock_unpoison(&app.sfu).set_manual_layer(now, &id, rid);
     if found {
+        app.sfu_notify.notify_one();
         StatusCode::NO_CONTENT
     } else {
         StatusCode::NOT_FOUND
@@ -242,18 +251,21 @@ async fn handle_dc_offer(
 
     let now = app.runtime.now();
     match lock_unpoison(&app.dc_hub).accept_offer(now, user_id, &body) {
-        Ok((session_id, answer_sdp)) => (
-            StatusCode::CREATED,
-            [
-                (header::CONTENT_TYPE, "application/sdp".to_owned()),
-                (
-                    header::LOCATION,
-                    format!("/api/streams/{channel}/dc/{session_id}"),
-                ),
-            ],
-            answer_sdp,
-        )
-            .into_response(),
+        Ok((session_id, answer_sdp)) => {
+            app.dc_notify.notify_one();
+            (
+                StatusCode::CREATED,
+                [
+                    (header::CONTENT_TYPE, "application/sdp".to_owned()),
+                    (
+                        header::LOCATION,
+                        format!("/api/streams/{channel}/dc/{session_id}"),
+                    ),
+                ],
+                answer_sdp,
+            )
+                .into_response()
+        }
         Err(err) => (StatusCode::BAD_REQUEST, err).into_response(),
     }
 }
@@ -345,6 +357,7 @@ async fn swarm_heartbeat(
     };
 
     // Award natural anti-leech Channel Points bonus for viewers uploading chunks to peers!
+    // Deliver PointsUpdated exclusively to the individual viewer (never O(N^2) room broadcast).
     if let Some(uid) = req.user_id.filter(|s| !s.trim().is_empty()) {
         let bonus = (req.stats.p2p_chunks_tx / 10).min(100);
         let ev = {
@@ -353,9 +366,10 @@ async fn swarm_heartbeat(
             chat.accrue_channel_points(&uid, 10, bonus)
         };
         if let Some(ev) = ev {
-            app.broadcast_event(&ev);
+            app.send_event_to_user(&uid, &ev);
         }
     }
+    app.invalidate_metrics_cache();
 
     Ok(Json(assignment))
 }
@@ -501,19 +515,18 @@ async fn handle_ws_swarm_connection(
         lock_unpoison(&app.chat).ensure_user(uid, uid, Role::Viewer);
     }
 
-    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<SwarmWsOutbound>();
-    {
+    let (out_tx, mut out_rx) =
+        tokio::sync::mpsc::channel::<SwarmWsOutbound>(SWARM_WS_QUEUE_CAPACITY);
+    let peer_key = PeerId::new(peer_id.clone());
+    let join_updates = {
         let mut swarm = lock_unpoison(&app.swarm);
-        swarm.register_peer(
-            app.stream_id,
-            PeerId::new(peer_id.clone()),
-            caps,
-            now_unix_ms(),
-        );
+        let updates =
+            swarm.register_peer_with_updates(app.stream_id, peer_key.clone(), caps, now_unix_ms());
         let mut hub = lock_unpoison(&app.swarm_hub);
         hub.register_ws(peer_id.clone(), out_tx.clone());
-    }
-    app.broadcast_swarm_assignments();
+        updates
+    };
+    app.dispatch_swarm_updates(join_updates, Some(&peer_key));
     app.sync_stream_metadata();
 
     let (mut ws_tx, mut ws_rx) = socket.split();
@@ -538,18 +551,19 @@ async fn handle_ws_swarm_connection(
                             lock_unpoison(&app.swarm_hub).relay_signal(&peer_id, &to, payload);
                         }
                         WsSwarmInbound::ReportBadChunk { suspect } => {
-                            let quarantined = lock_unpoison(&app.swarm).report_bad_chunk(
-                                app.stream_id,
-                                &PeerId::new(peer_id.clone()),
-                                &PeerId::new(suspect),
-                            );
+                            let (quarantined, updates) = lock_unpoison(&app.swarm)
+                                .report_bad_chunk_with_updates(
+                                    app.stream_id,
+                                    &peer_key,
+                                    &PeerId::new(suspect),
+                                );
                             if quarantined {
-                                app.broadcast_swarm_assignments();
+                                app.dispatch_swarm_updates(updates, None);
                             }
                         }
                         WsSwarmInbound::Ping => {
-                            let _ =
-                                out_tx.send(SwarmWsOutbound::Text(r#"{"type":"pong"}"#.to_owned()));
+                            let _ = out_tx
+                                .try_send(SwarmWsOutbound::Text(r#"{"type":"pong"}"#.to_owned()));
                         }
                     }
                 }
@@ -560,13 +574,14 @@ async fn handle_ws_swarm_connection(
     }
 
     writer.abort();
-    {
+    let leave_updates = {
         let mut swarm = lock_unpoison(&app.swarm);
-        swarm.remove_peer(app.stream_id, &PeerId::new(peer_id.clone()));
+        let (_, updates) = swarm.remove_peer_with_updates(app.stream_id, &peer_key);
         let mut hub = lock_unpoison(&app.swarm_hub);
         hub.unregister_ws(&peer_id);
-    }
-    app.broadcast_swarm_assignments();
+        updates
+    };
+    app.dispatch_swarm_updates(leave_updates, None);
     app.sync_stream_metadata();
 }
 
@@ -642,7 +657,9 @@ async fn handle_ws_connection(
         let _ = ws_tx.send(Message::Text(json.into())).await;
     }
 
-    let (direct_tx, mut direct_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (direct_tx, mut direct_rx) =
+        tokio::sync::mpsc::channel::<String>(CHAT_DIRECT_QUEUE_CAPACITY);
+    let ws_conn_id = app.register_user_ws(&user_id, direct_tx.clone());
 
     let writer = tokio::spawn(async move {
         loop {
@@ -684,11 +701,11 @@ async fn handle_ws_connection(
                             now_unix_ms(),
                         );
                         for ev in outcome.broadcast {
-                            app.broadcast_event(&ev);
+                            app.broadcast_event_async(&ev).await;
                         }
                         for ev in outcome.direct {
                             if let Ok(json) = serde_json::to_string(&ev) {
-                                let _ = direct_tx.send(json);
+                                let _ = direct_tx.try_send(json);
                             }
                         }
                     }
@@ -699,7 +716,7 @@ async fn handle_ws_connection(
                             retry_after_ms: None,
                         };
                         if let Ok(json) = serde_json::to_string(&rej) {
-                            let _ = direct_tx.send(json);
+                            let _ = direct_tx.try_send(json);
                         }
                     }
                 }
@@ -710,6 +727,7 @@ async fn handle_ws_connection(
     }
 
     writer.abort();
+    app.unregister_user_ws(&user_id, ws_conn_id);
     app.active_ws_viewers.fetch_sub(1, Ordering::Relaxed);
     app.sync_stream_metadata();
 }
@@ -727,6 +745,7 @@ struct ChannelInfoResponse {
     dc_udp_addr: String,
     rtmp_addr: Option<String>,
     srt_addr: Option<String>,
+    ice_servers: Vec<String>,
     ingest_protocol: Option<&'static str>,
     ingest_stats: IngestStatsSnapshot,
     dvr: DvrStatus,
@@ -757,6 +776,7 @@ async fn get_channel_info(State(app): State<AppState>) -> Json<ChannelInfoRespon
         dc_udp_addr: app.dc_udp_addr.to_string(),
         rtmp_addr: app.rtmp_addr.map(|a| a.to_string()),
         srt_addr: app.srt_addr.map(|a| a.to_string()),
+        ice_servers: app.config.ice_servers.clone(),
         ingest_protocol,
         ingest_stats,
         dvr: dvr_status,
@@ -829,7 +849,7 @@ async fn create_clip_rest(
         if let ServerEvent::ClipCreated(marker) = ev {
             created_id = Some(marker.id);
         }
-        app.broadcast_event(ev);
+        app.broadcast_event_async(ev).await;
     }
 
     let Some(clip_id) = created_id else {
@@ -919,7 +939,7 @@ async fn post_mod_action(
     }
     let outcome = lock_unpoison(&app.chat).handle_mod_action("owner", action, now_unix_ms());
     for ev in &outcome.broadcast {
-        app.broadcast_event(ev);
+        app.broadcast_event_async(ev).await;
     }
     if !outcome.direct.is_empty() && outcome.broadcast.is_empty() {
         return Ok(Json(outcome.direct));
@@ -967,7 +987,7 @@ async fn post_mod_poll(
     };
     let outcome = lock_unpoison(&app.chat).handle_client_msg("owner", msg, now_unix_ms());
     for ev in &outcome.broadcast {
-        app.broadcast_event(ev);
+        app.broadcast_event_async(ev).await;
     }
     if outcome.broadcast.is_empty() {
         Ok(Json(outcome.direct))
@@ -1015,7 +1035,7 @@ async fn post_mod_prediction(
     };
     let outcome = lock_unpoison(&app.chat).handle_client_msg("owner", msg, now_unix_ms());
     for ev in &outcome.broadcast {
-        app.broadcast_event(ev);
+        app.broadcast_event_async(ev).await;
     }
     if outcome.broadcast.is_empty() {
         Ok(Json(outcome.direct))
@@ -1050,82 +1070,12 @@ async fn health(State(app): State<AppState>) -> Json<HealthResponse> {
     })
 }
 
-#[derive(Serialize)]
-struct LayerMetric {
-    rid: String,
-    bitrate_kbps: f64,
-}
-
-#[derive(Serialize)]
-struct MetricsResponse {
-    channel: String,
-    is_live: bool,
-    ingest_protocol: Option<&'static str>,
-    active_publishers: usize,
-    whep_subscribers: usize,
-    ws_viewers: u64,
-    dc_viewers: usize,
-    viewer_count: u64,
-    layers: Vec<LayerMetric>,
-    swarm: rtci_swarm::SwarmMetricsSnapshot,
-    ingest_stats: IngestStatsSnapshot,
-    dvr: DvrStatus,
-    origin_egress_ratio: f64,
-    p2p_offload_ratio: f64,
-}
-
-async fn get_metrics_json(State(app): State<AppState>) -> Json<MetricsResponse> {
-    let now = app.runtime.now();
-    let (whip_publishers, whep_subscribers, layers) = {
-        let mut sfu = lock_unpoison(&app.sfu);
-        let pubs = usize::from(sfu.publisher().is_some());
-        let subs = sfu.subscriber_list().len();
-        let ls = sfu
-            .layers(now)
-            .into_iter()
-            .map(|l| LayerMetric {
-                rid: l.rid,
-                bitrate_kbps: (l.bitrate_bps / 1000.0).round(),
-            })
-            .collect();
-        (pubs, subs, ls)
-    };
-    let ingest_protocol = app.active_ingest_protocol().map(|p| p.as_str());
-    let ingest_stats = lock_unpoison(&app.ingest).snapshot();
-    let active_publishers =
-        whip_publishers + ingest_stats.active_rtmp_sessions + ingest_stats.active_srt_sessions;
-    let dvr = lock_unpoison(&app.dvr).status();
-    let swarm = lock_unpoison(&app.swarm).metrics(app.stream_id);
-    let meta = lock_unpoison(&app.chat).metadata().clone();
-    let dc_viewers = lock_unpoison(&app.dc_hub).peer_count();
-    let ws_viewers = app.active_ws_viewers.load(Ordering::Relaxed);
-    let p2p_offload_ratio = swarm.origin_offload_ratio;
-    let origin_egress_ratio = if swarm.total_p2p_chunks_rx + swarm.total_origin_chunks_rx == 0 {
-        1.0
-    } else {
-        1.0 - p2p_offload_ratio
-    };
-
-    Json(MetricsResponse {
-        channel: meta.channel,
-        is_live: meta.is_live,
-        ingest_protocol,
-        active_publishers,
-        whep_subscribers,
-        ws_viewers,
-        dc_viewers,
-        viewer_count: meta.viewer_count,
-        layers,
-        swarm,
-        ingest_stats,
-        dvr,
-        origin_egress_ratio,
-        p2p_offload_ratio,
-    })
+async fn get_metrics_json(State(app): State<AppState>) -> Json<MetricsSnapshot> {
+    Json(app.get_metrics_snapshot())
 }
 
 async fn get_metrics_prometheus(State(app): State<AppState>) -> Response {
-    let m = get_metrics_json(State(app)).await.0;
+    let m = app.get_metrics_snapshot();
     let body = format!(
         "# HELP rtci_live_publishers_active Active WHIP publishers\n\
          # TYPE rtci_live_publishers_active gauge\n\

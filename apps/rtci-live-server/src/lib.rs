@@ -7,11 +7,14 @@
 pub mod dc_hub;
 pub mod dvr;
 pub mod ingest;
+pub mod live_sfu;
+pub mod media_pipeline;
 pub mod routes;
 pub mod state;
 pub mod swarm_hub;
 
 pub use dvr::{ClipFormat, ClipSummary, DvrConfig, DvrEngine, DvrStatus};
 pub use ingest::{IngestProtocol, IngestStatsSnapshot};
+pub use live_sfu::{LiveSfu, LiveSfuDriver, SfuMetricsSnapshot};
 pub use routes::build_router;
 pub use state::{AppState, ServerConfig};

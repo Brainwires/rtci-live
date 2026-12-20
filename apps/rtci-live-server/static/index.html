@@ -354,6 +354,7 @@
     dc_signaling_path: "/api/streams/live/dc",
     swarm_path: "/api/streams/live/swarm",
     ws_swarm_path: "/ws/swarm/live",
+    ice_servers: [],
   };
   let ws = null;
   let chatPc = null;
@@ -366,12 +367,27 @@
   let whepPc = null;
   let whepSessionUrl = null;
   let whepSessionId = null;
+  let whepWatching = false;
+  let whepReconnectTimer = null;
+  let whepReconnectDelayMs = 1000;
+  let liveEdgeTimer = null;
+  let lastVideoCurrentTime = -1;
+  let videoStallTicks = 0;
   let whipPc = null;
   let whipSessionUrl = null;
   let localStream = null;
   let lastBytesReceived = 0;
   let lastStatsTs = 0;
   let swarmClient = null;
+
+  function getRtcConfig() {
+    const servers = Array.isArray(channelInfo.ice_servers)
+      ? channelInfo.ice_servers
+          .filter((u) => typeof u === "string" && u.trim().length > 0)
+          .map((u) => ({ urls: u.trim() }))
+      : [];
+    return servers.length > 0 ? { iceServers: servers } : {};
+  }
 
   async function init() {
     try {
@@ -393,8 +409,8 @@
     connectChat();
     swarmClient = new SwarmClient();
     swarmClient.start();
-    setInterval(pollMetrics, 1500);
-    setInterval(pollWhepStats, 1500);
+    setInterval(() => { if (!document.hidden) pollMetrics(); }, 5000);
+    setInterval(() => { if (!document.hidden) pollWhepStats(); }, 2000);
   }
 
   function updateObsUrl() {
@@ -490,7 +506,7 @@
     $("chatConnState").textContent = "Connecting (WebRTC DC)...";
 
     try {
-      const pc = new RTCPeerConnection();
+      const pc = new RTCPeerConnection(getRtcConfig());
       chatPc = pc;
       const dc = pc.createDataChannel("chat", { ordered: true });
       chatDc = dc;
@@ -513,11 +529,7 @@
       };
 
       await pc.setLocalDescription(await pc.createOffer());
-      await new Promise(done => {
-        if (pc.iceGatheringState === "complete") return done();
-        pc.onicegatheringstatechange = () => pc.iceGatheringState === "complete" && done();
-        setTimeout(done, 1200);
-      });
+      await waitForInitialIce(pc, 300);
       if (seq !== chatSessionSeq) { pc.close(); return; }
 
       const headers = { "Content-Type": "application/sdp" };
@@ -606,7 +618,9 @@
         }
         break;
       case "points_updated":
-        $("pointsLabel").textContent = `Channel Points: ${ev.balance}`;
+        if (!ev.user_id || ev.user_id === myUserId) {
+          $("pointsLabel").textContent = `Channel Points: ${ev.balance}`;
+        }
         break;
       case "clip_created":
         appendClipAnnouncement(ev);
@@ -804,14 +818,73 @@
     setTimeout(() => span.remove(), 1850);
   }
 
-  // RFC 9725 WHIP / WHEP helper
-  async function exchangeSdp(pc, url, bearerToken) {
-    await pc.setLocalDescription(await pc.createOffer());
-    await new Promise(done => {
+  // Short initial ICE gather wait (resolves immediately on first candidate or complete, capped at maxMs)
+  function waitForInitialIce(pc, maxMs) {
+    return new Promise((done) => {
       if (pc.iceGatheringState === "complete") return done();
-      pc.onicegatheringstatechange = () => pc.iceGatheringState === "complete" && done();
-      setTimeout(done, 1500);
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        done();
+      };
+      const timer = setTimeout(finish, maxMs);
+      const prevGather = pc.onicegatheringstatechange;
+      pc.onicegatheringstatechange = (ev) => {
+        if (prevGather) prevGather(ev);
+        if (pc.iceGatheringState === "complete") finish();
+      };
+      const prevCand = pc.onicecandidate;
+      pc.onicecandidate = (ev) => {
+        if (prevCand) prevCand(ev);
+        if (!ev.candidate || ev.candidate.candidate) {
+          // Allow a brief 40ms burst for sibling candidates, then proceed immediately
+          setTimeout(finish, 40);
+        }
+      };
     });
+  }
+
+  function buildTrickleIceSdpFrag(localSdp, candidate) {
+    const lines = String(localSdp || "").split(/\r?\n/);
+    const ufrag = lines.find((l) => l.startsWith("a=ice-ufrag:")) || "";
+    const pwd = lines.find((l) => l.startsWith("a=ice-pwd:")) || "";
+    if (!ufrag || !pwd) return null;
+    const mid = candidate && candidate.sdpMid != null ? candidate.sdpMid : "0";
+    const candLine = candidate && candidate.candidate
+      ? `a=${candidate.candidate}`
+      : "a=end-of-candidates";
+    return `${ufrag}\r\n${pwd}\r\na=mid:${mid}\r\n${candLine}\r\n`;
+  }
+
+  // RFC 9725 WHIP / WHEP helper with short gather timeout + trickle ICE PATCH support
+  async function exchangeSdp(pc, url, bearerToken) {
+    const bufferedCandidates = [];
+    let sessionUrl = null;
+    let sessionEtag = null;
+
+    const sendTrickleCandidate = (candidate) => {
+      if (!sessionUrl || !pc.localDescription) return;
+      const frag = buildTrickleIceSdpFrag(pc.localDescription.sdp, candidate);
+      if (!frag) return;
+      const headers = { "Content-Type": "application/trickle-ice-sdpfrag" };
+      if (bearerToken) headers["Authorization"] = `Bearer ${bearerToken}`;
+      if (sessionEtag) headers["If-Match"] = sessionEtag;
+      fetch(sessionUrl, { method: "PATCH", headers, body: frag }).catch(() => {});
+    };
+
+    pc.onicecandidate = (ev) => {
+      if (sessionUrl) {
+        sendTrickleCandidate(ev.candidate);
+      } else {
+        bufferedCandidates.push(ev.candidate);
+      }
+    };
+
+    await pc.setLocalDescription(await pc.createOffer());
+    await waitForInitialIce(pc, 250);
+
     const headers = { "Content-Type": "application/sdp" };
     if (bearerToken) headers["Authorization"] = `Bearer ${bearerToken}`;
     for (let attempt = 0; attempt < 30; attempt++) {
@@ -822,32 +895,128 @@
         continue;
       }
       if (r.status !== 201) throw new Error(`${url} failed: HTTP ${r.status} ${await r.text()}`);
+      sessionUrl = new URL(r.headers.get("Location"), location.href).toString();
+      sessionEtag = r.headers.get("ETag") || "*";
       await pc.setRemoteDescription({ type: "answer", sdp: await r.text() });
-      return new URL(r.headers.get("Location"), location.href).toString();
+      // Trickle any candidates gathered after initial SDP snapshot
+      while (bufferedCandidates.length > 0) {
+        const c = bufferedCandidates.shift();
+        if (c && pc.localDescription && !pc.localDescription.sdp.includes(c.candidate)) {
+          sendTrickleCandidate(c);
+        }
+      }
+      return sessionUrl;
     }
     throw new Error("Timed out waiting for stream");
   }
 
-  // WHEP Playback
-  $("watchBtn").onclick = async () => {
+  function stopLiveEdgeMonitor() {
+    if (liveEdgeTimer) { clearInterval(liveEdgeTimer); liveEdgeTimer = null; }
+    const v = $("remoteVideo");
+    if (v) v.playbackRate = 1.0;
+    lastVideoCurrentTime = -1;
+    videoStallTicks = 0;
+  }
+
+  function scheduleWhepReconnect(reason) {
+    if (!whepWatching || whepReconnectTimer) return;
+    const delay = whepReconnectDelayMs;
+    whepReconnectDelayMs = Math.min(10000, whepReconnectDelayMs * 2);
+    $("playerStatePill").textContent = `Reconnecting (${reason}) in ${(delay / 1000).toFixed(0)}s...`;
+    whepReconnectTimer = setTimeout(() => {
+      whepReconnectTimer = null;
+      if (whepWatching) startWhepPlayback();
+    }, delay);
+  }
+
+  function startLiveEdgeMonitor() {
+    stopLiveEdgeMonitor();
+    liveEdgeTimer = setInterval(() => {
+      const v = $("remoteVideo");
+      if (!whepWatching || !whepPc || !v || v.paused) return;
+      // Detect playback stall when connection is ostensibly up
+      if (whepPc.connectionState === "connected") {
+        if (v.currentTime === lastVideoCurrentTime && v.readyState < 3) {
+          videoStallTicks += 1;
+          if (videoStallTicks >= 8) { // ~4 seconds stalled
+            videoStallTicks = 0;
+            scheduleWhepReconnect("stall");
+            return;
+          }
+        } else {
+          videoStallTicks = 0;
+        }
+        lastVideoCurrentTime = v.currentTime;
+      }
+      // Gentle live-edge playbackRate catch-up (1.05x when >500ms behind live edge)
+      if (v.buffered && v.buffered.length > 0) {
+        const liveEdge = v.buffered.end(v.buffered.length - 1);
+        const lagSec = liveEdge - v.currentTime;
+        if (lagSec > 2.5) {
+          try { v.currentTime = Math.max(0, liveEdge - 0.1); } catch {}
+          v.playbackRate = 1.0;
+        } else if (lagSec > 0.5) {
+          if (v.playbackRate !== 1.05) v.playbackRate = 1.05;
+        } else if (lagSec < 0.2 && v.playbackRate !== 1.0) {
+          v.playbackRate = 1.0;
+        }
+      }
+    }, 500);
+  }
+
+  async function startWhepPlayback() {
+    if (whepReconnectTimer) { clearTimeout(whepReconnectTimer); whepReconnectTimer = null; }
+    stopLiveEdgeMonitor();
     try {
       if (whepPc) { whepPc.close(); whepPc = null; }
       if (whepSessionUrl) { fetch(whepSessionUrl, { method: "DELETE" }).catch(() => {}); whepSessionUrl = null; }
       $("playerStatePill").textContent = "Connecting WHEP...";
-      whepPc = new RTCPeerConnection();
-      whepPc.addTransceiver("video", { direction: "recvonly" });
-      whepPc.addTransceiver("audio", { direction: "recvonly" });
+      const pc = new RTCPeerConnection(getRtcConfig());
+      whepPc = pc;
+      pc.addTransceiver("video", { direction: "recvonly" });
+      pc.addTransceiver("audio", { direction: "recvonly" });
       const media = new MediaStream();
-      whepPc.ontrack = (e) => { media.addTrack(e.track); $("remoteVideo").srcObject = media; };
-      whepPc.onconnectionstatechange = () => {
-        $("playerStatePill").textContent = `WHEP: ${whepPc.connectionState}`;
+      pc.ontrack = (e) => {
+        // Low-latency jitter buffer / playout hints when supported by the browser
+        if (e.receiver) {
+          try {
+            if ("jitterBufferTarget" in e.receiver) e.receiver.jitterBufferTarget = 50;
+          } catch {}
+          try {
+            if ("playoutDelayHint" in e.receiver) e.receiver.playoutDelayHint = 0.05;
+          } catch {}
+        }
+        media.addTrack(e.track);
+        const video = $("remoteVideo");
+        video.srcObject = media;
+        video.play?.().catch(() => {});
       };
-      whepSessionUrl = await exchangeSdp(whepPc, channelInfo.whep_path, null);
+      pc.onconnectionstatechange = () => {
+        if (pc !== whepPc) return;
+        $("playerStatePill").textContent = `WHEP: ${pc.connectionState}`;
+        if (pc.connectionState === "connected") {
+          whepReconnectDelayMs = 1000;
+          startLiveEdgeMonitor();
+        } else if (pc.connectionState === "failed" || pc.connectionState === "disconnected") {
+          scheduleWhepReconnect(pc.connectionState);
+        }
+      };
+      whepSessionUrl = await exchangeSdp(pc, channelInfo.whep_path, null);
+      if (pc !== whepPc) return;
       whepSessionId = whepSessionUrl.split("/").pop();
       $("playerStatePill").textContent = `Connected (${whepSessionId})`;
+      startLiveEdgeMonitor();
     } catch (e) {
       $("playerStatePill").textContent = "WHEP error: " + e.message;
+      if (whepWatching) scheduleWhepReconnect("error");
     }
+  }
+
+  // WHEP Playback
+  $("watchBtn").onclick = async () => {
+    whepWatching = true;
+    whepReconnectDelayMs = 1000;
+    await startWhepPlayback();
   };
 
   $("layerSelect").onchange = () => {
@@ -866,7 +1035,7 @@
         ? await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true })
         : await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720 }, audio: true });
       $("localPreview").srcObject = localStream;
-      whipPc = new RTCPeerConnection();
+      whipPc = new RTCPeerConnection(getRtcConfig());
       for (const track of localStream.getAudioTracks()) {
         whipPc.addTransceiver(track, { direction: "sendonly" });
       }
@@ -1176,7 +1345,8 @@
 
     async verifyChunk(chunk) {
       if (this.streamId !== null && chunk.stream_id !== this.streamId) return false;
-      if (!this.ed25519Supported || !this.originVerifyKey) return true;
+      // Fail closed: never accept unverified chunks if WebCrypto Ed25519 is unavailable.
+      if (!this.ed25519Supported || !this.originVerifyKey) return false;
       try {
         const payloadHash = new Uint8Array(await crypto.subtle.digest("SHA-256", chunk.payload));
         const preimage = new Uint8Array(80);
@@ -1211,9 +1381,20 @@
       this.assignment = msg.assignment;
       await this.ensureOriginKey(msg.origin_public_key_hex);
       const neighbors = (this.assignment && this.assignment.neighbors) || [];
+      const desiredIds = new Set();
       for (const n of neighbors) {
         const remoteId = typeof n.peer_id === "string" ? n.peer_id : String(n.peer_id);
-        if (!remoteId || remoteId === this.peerId) continue;
+        if (remoteId && remoteId !== this.peerId) {
+          desiredIds.add(remoteId);
+        }
+      }
+      // Close dropped swarm RTCPeerConnections so removed/evicted peers never leak FDs or CPU.
+      for (const existingId of Array.from(this.peers.keys())) {
+        if (!desiredIds.has(existingId)) {
+          this.closePeer(existingId);
+        }
+      }
+      for (const remoteId of desiredIds) {
         if (this.peers.has(remoteId)) continue;
         if (this.peerId < remoteId) {
           await this.initiatePeer(remoteId);
@@ -1226,7 +1407,7 @@
     }
 
     createPeerEntry(remoteId) {
-      const pc = new RTCPeerConnection();
+      const pc = new RTCPeerConnection(getRtcConfig());
       const entry = { pc, dc: null, pendingIce: [] };
       this.peers.set(remoteId, entry);
 

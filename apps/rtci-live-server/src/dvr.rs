@@ -175,6 +175,32 @@ struct StoredClip {
     fmp4_bytes: Vec<u8>,
 }
 
+/// Self-contained snapshot of DVR frames and track config needed to mux a clip off-lock
+/// (e.g. inside `tokio::task::spawn_blocking`).
+pub struct ClipExportJob {
+    marker: ClipMarker,
+    video_codec: VideoCodec,
+    video_width: u32,
+    video_height: u32,
+    audio_sample_rate: u32,
+    audio_channels: u16,
+    frames: Vec<DvrFrame>,
+}
+
+/// Completed WebM + fMP4 clip ready to be inserted into [`DvrEngine`].
+pub struct MuxedClip {
+    summary: ClipSummary,
+    webm_bytes: Vec<u8>,
+    fmp4_bytes: Vec<u8>,
+}
+
+impl MuxedClip {
+    /// Returns the public summary metadata for this muxed clip.
+    pub fn summary(&self) -> &ClipSummary {
+        &self.summary
+    }
+}
+
 /// Live DVR recorder & clip exporter engine backed by `rtci-record`.
 pub struct DvrEngine {
     config: DvrConfig,
@@ -190,7 +216,8 @@ pub struct DvrEngine {
     active_segment_has_frames: bool,
     total_video_frames: u64,
     total_audio_frames: u64,
-    last_pts_ms: u64,
+    last_video_pts_ms: Option<u64>,
+    last_audio_pts_ms: Option<u64>,
     clips: BTreeMap<u64, StoredClip>,
 }
 
@@ -227,9 +254,16 @@ impl DvrEngine {
             active_segment_has_frames: false,
             total_video_frames: 0,
             total_audio_frames: 0,
-            last_pts_ms: 0,
+            last_video_pts_ms: None,
+            last_audio_pts_ms: None,
             clips: BTreeMap::new(),
         }
+    }
+
+    fn max_pts_ms(&self) -> u64 {
+        self.last_video_pts_ms
+            .unwrap_or(0)
+            .max(self.last_audio_pts_ms.unwrap_or(0))
     }
 
     /// Updates the active video codec if a newly ingested track uses a different codec.
@@ -262,8 +296,7 @@ impl DvrEngine {
         let Ok(synced) = self.sync.observe(SYNC_VIDEO_TRACK_ID, rtp_timestamp) else {
             return;
         };
-        let pts_ms = synced.pts_ms.max(self.last_pts_ms);
-        self.push_video_frame(pts_ms, is_keyframe, payload);
+        self.push_video_frame(synced.pts_ms, is_keyframe, payload);
     }
 
     /// Pushes an encoded audio frame using its 32-bit 48 kHz RTP timestamp.
@@ -274,17 +307,18 @@ impl DvrEngine {
         let Ok(synced) = self.sync.observe(SYNC_AUDIO_TRACK_ID, rtp_timestamp) else {
             return;
         };
-        let pts_ms = synced.pts_ms.max(self.last_pts_ms);
-        self.push_audio_frame(pts_ms, payload);
+        self.push_audio_frame(synced.pts_ms, payload);
     }
 
-    /// Pushes an encoded video frame with a monotonic presentation timestamp in milliseconds.
+    /// Pushes an encoded video frame with a per-track monotonic presentation timestamp in ms.
     pub fn push_video_frame(&mut self, pts_ms: u64, is_keyframe: bool, payload: &[u8]) {
         if payload.is_empty() {
             return;
         }
-        let pts_ms = pts_ms.max(self.last_pts_ms);
-        self.last_pts_ms = pts_ms;
+        let pts_ms = self
+            .last_video_pts_ms
+            .map_or(pts_ms, |prev| pts_ms.max(prev));
+        self.last_video_pts_ms = Some(pts_ms);
         self.total_video_frames = self.total_video_frames.saturating_add(1);
         self.active_segment_has_frames = true;
 
@@ -300,13 +334,15 @@ impl DvrEngine {
         self.trim_rings();
     }
 
-    /// Pushes an encoded audio frame with a monotonic presentation timestamp in milliseconds.
+    /// Pushes an encoded audio frame with a per-track monotonic presentation timestamp in ms.
     pub fn push_audio_frame(&mut self, pts_ms: u64, payload: &[u8]) {
         if payload.is_empty() {
             return;
         }
-        let pts_ms = pts_ms.max(self.last_pts_ms);
-        self.last_pts_ms = pts_ms;
+        let pts_ms = self
+            .last_audio_pts_ms
+            .map_or(pts_ms, |prev| pts_ms.max(prev));
+        self.last_audio_pts_ms = Some(pts_ms);
         self.total_audio_frames = self.total_audio_frames.saturating_add(1);
         self.active_segment_has_frames = true;
 
@@ -331,7 +367,7 @@ impl DvrEngine {
         let base_ms = if self.frames.is_empty() {
             0
         } else {
-            self.last_pts_ms.saturating_add(33)
+            self.max_pts_ms().saturating_add(33)
         };
         for i in 0..count {
             let pts_ms = base_ms.saturating_add((i as u64).saturating_mul(33));
@@ -343,74 +379,95 @@ impl DvrEngine {
         }
     }
 
-    /// Captures and muxes a real downloadable WebM + fMP4 clip for `marker`.
-    ///
-    /// If the live DVR ring currently contains frames, the requested trailing window (aligned
-    /// to a keyframe when available) is muxed. If no live frames have arrived yet (e.g. demo
-    /// mode), a clean synthetic GOP is muxed so the returned container files are always valid.
-    pub fn capture_clip(&mut self, marker: &ClipMarker) -> Result<ClipSummary, String> {
+    /// Snapshots the trailing DVR window for `marker` so heavy WebM + fMP4 muxing can run
+    /// on a blocking worker thread outside `Mutex<DvrEngine>`.
+    pub fn prepare_clip_export(&self, marker: &ClipMarker) -> ClipExportJob {
         let window_ms = u64::from(marker.duration_secs.clamp(5, 60)).saturating_mul(1_000);
         let frames = self.snapshot_window_frames(window_ms);
+        ClipExportJob {
+            marker: marker.clone(),
+            video_codec: self.video_codec,
+            video_width: self.video_width,
+            video_height: self.video_height,
+            audio_sample_rate: self.audio_sample_rate,
+            audio_channels: self.audio_channels,
+            frames,
+        }
+    }
 
-        let fmp4_codec = match self.video_codec {
+    /// Performs CPU-heavy WebM + fMP4 muxing on a prepared [`ClipExportJob`] with no locks held.
+    pub fn mux_clip_export(job: ClipExportJob) -> Result<MuxedClip, String> {
+        let fmp4_codec = match job.video_codec {
             VideoCodec::Vp8 => VideoCodec::H264,
             other => other,
         };
 
         let webm_bytes = mux_clip_webm(
-            self.video_codec,
-            self.video_width,
-            self.video_height,
-            self.audio_sample_rate,
-            self.audio_channels,
-            &frames,
+            job.video_codec,
+            job.video_width,
+            job.video_height,
+            job.audio_sample_rate,
+            job.audio_channels,
+            &job.frames,
         )?;
         let fmp4_bytes = mux_clip_fmp4(
             fmp4_codec,
-            self.video_width,
-            self.video_height,
-            self.audio_sample_rate,
-            self.audio_channels,
-            &frames,
+            job.video_width,
+            job.video_height,
+            job.audio_sample_rate,
+            job.audio_channels,
+            &job.frames,
         )?;
 
-        let video_frames = frames
+        let video_frames = job
+            .frames
             .iter()
             .filter(|f| matches!(f.kind, FrameKind::Video { .. }))
             .count();
-        let audio_frames = frames
+        let audio_frames = job
+            .frames
             .iter()
             .filter(|f| matches!(f.kind, FrameKind::Audio))
             .count();
-        let actual_duration_ms = match (frames.first(), frames.last()) {
+        let actual_duration_ms = match (job.frames.first(), job.frames.last()) {
             (Some(first), Some(last)) => last.pts_ms.saturating_sub(first.pts_ms),
             _ => 0,
         };
 
         let summary = ClipSummary {
-            id: marker.id,
-            title: marker.title.clone(),
-            created_by: marker.created_by.clone(),
-            created_at_ms: marker.created_at_ms,
-            stream_pts_ms: marker.stream_pts_ms,
-            duration_secs: marker.duration_secs,
+            id: job.marker.id,
+            title: job.marker.title,
+            created_by: job.marker.created_by,
+            created_at_ms: job.marker.created_at_ms,
+            stream_pts_ms: job.marker.stream_pts_ms,
+            duration_secs: job.marker.duration_secs,
             actual_duration_ms,
             format: ClipFormat::Webm.as_str(),
             size_bytes: webm_bytes.len(),
             fmp4_size_bytes: fmp4_bytes.len(),
-            download_url: format!("/api/clips/{}/download?format=webm", marker.id),
-            fmp4_download_url: format!("/api/clips/{}/download?format=fmp4", marker.id),
-            video_codec: codec_label(self.video_codec).to_owned(),
+            download_url: format!("/api/clips/{}/download?format=webm", job.marker.id),
+            fmp4_download_url: format!("/api/clips/{}/download?format=fmp4", job.marker.id),
+            video_codec: codec_label(job.video_codec).to_owned(),
             video_frames,
             audio_frames,
         };
 
+        Ok(MuxedClip {
+            summary,
+            webm_bytes,
+            fmp4_bytes,
+        })
+    }
+
+    /// Stores a previously muxed clip into the bounded in-memory clip table.
+    pub fn store_muxed_clip(&mut self, clip: MuxedClip) -> ClipSummary {
+        let summary = clip.summary.clone();
         self.clips.insert(
-            marker.id,
+            summary.id,
             StoredClip {
-                summary: summary.clone(),
-                webm_bytes,
-                fmp4_bytes,
+                summary: clip.summary,
+                webm_bytes: clip.webm_bytes,
+                fmp4_bytes: clip.fmp4_bytes,
             },
         );
         while self.clips.len() > self.config.max_clips {
@@ -420,8 +477,18 @@ impl DvrEngine {
                 break;
             }
         }
+        summary
+    }
 
-        Ok(summary)
+    /// Captures and muxes a real downloadable WebM + fMP4 clip for `marker` synchronously.
+    ///
+    /// Async callers should prefer [`Self::prepare_clip_export`] + `tokio::task::spawn_blocking`
+    /// running [`Self::mux_clip_export`] + [`Self::store_muxed_clip`] so `Mutex<DvrEngine>` is
+    /// never held during container muxing.
+    pub fn capture_clip(&mut self, marker: &ClipMarker) -> Result<ClipSummary, String> {
+        let job = self.prepare_clip_export(marker);
+        let muxed = Self::mux_clip_export(job)?;
+        Ok(self.store_muxed_clip(muxed))
     }
 
     /// Returns all available exported clips ordered by clip ID.
@@ -476,7 +543,7 @@ impl DvrEngine {
 
     fn trim_rings(&mut self) {
         let cutoff = self
-            .last_pts_ms
+            .max_pts_ms()
             .saturating_sub(self.config.max_retention_ms);
         while self.frames.len() > self.config.max_frames
             || self.frames.front().is_some_and(|f| f.pts_ms < cutoff)
@@ -493,7 +560,7 @@ impl DvrEngine {
             return fallback_synthetic_frames();
         }
 
-        let latest_pts = self.frames.back().map_or(0, |f| f.pts_ms);
+        let latest_pts = self.max_pts_ms();
         let cutoff = latest_pts.saturating_sub(window_ms);
 
         // Find the first index inside the window; prefer starting at a video keyframe.
@@ -518,6 +585,9 @@ impl DvrEngine {
         if slice.is_empty() {
             slice = self.frames.iter().cloned().collect();
         }
+
+        // Audio and video track independent PTS timelines; sort stably by PTS before muxing.
+        slice.sort_by_key(|f| f.pts_ms);
 
         // Normalize timestamps to start at 0 ms for clean standalone clip playback.
         let base_pts = slice.first().map_or(0, |f| f.pts_ms);
@@ -740,5 +810,51 @@ mod tests {
         assert!(fmp4.windows(4).any(|w| w == b"moov"));
         assert!(fmp4.windows(4).any(|w| w == b"moof"));
         assert!(fmp4.windows(4).any(|w| w == b"mdat"));
+    }
+
+    #[test]
+    fn dvr_tracks_audio_and_video_pts_independently() {
+        let mut dvr = DvrEngine::new(DvrConfig::default());
+
+        // Video arrives ahead of audio, then audio arrives with an earlier PTS (80ms < 100ms),
+        // then audio advances ahead of video (140ms > 133ms). Neither track should clamp the other!
+        dvr.push_video_frame(100, true, &synthetic_h264_frame(true, 0));
+        dvr.push_audio_frame(80, &synthetic_opus_frame(0));
+        dvr.push_audio_frame(140, &synthetic_opus_frame(1));
+        dvr.push_video_frame(133, false, &synthetic_h264_frame(false, 1));
+
+        assert_eq!(dvr.last_video_pts_ms, Some(133));
+        assert_eq!(dvr.last_audio_pts_ms, Some(140));
+
+        let video_pts: Vec<u64> = dvr
+            .frames
+            .iter()
+            .filter(|f| matches!(f.kind, FrameKind::Video { .. }))
+            .map(|f| f.pts_ms)
+            .collect();
+        let audio_pts: Vec<u64> = dvr
+            .frames
+            .iter()
+            .filter(|f| matches!(f.kind, FrameKind::Audio))
+            .map(|f| f.pts_ms)
+            .collect();
+        assert_eq!(video_pts, vec![100, 133]);
+        assert_eq!(audio_pts, vec![80, 140]);
+
+        // Offloaded prepare -> mux -> store path produces valid clips with sorted timestamps.
+        let marker = ClipMarker {
+            id: 7,
+            title: "Per-Track PTS".to_owned(),
+            created_by: "tester".to_owned(),
+            stream_pts_ms: 140,
+            created_at_ms: 1_700_000_000_000,
+            duration_secs: 10,
+        };
+        let job = dvr.prepare_clip_export(&marker);
+        assert!(job.frames.windows(2).all(|w| w[0].pts_ms <= w[1].pts_ms));
+        let muxed = DvrEngine::mux_clip_export(job).expect("off-lock mux");
+        let summary = dvr.store_muxed_clip(muxed);
+        assert_eq!(summary.video_frames, 2);
+        assert_eq!(summary.audio_frames, 2);
     }
 }

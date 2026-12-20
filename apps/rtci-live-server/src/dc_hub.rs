@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use bytes::BytesMut;
 use rtci::data_channel::RTCDataChannelId;
+use rtci::ice::mdns::MulticastDnsMode;
 use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtci::peer_connection::event::{RTCDataChannelEvent, RTCPeerConnectionEvent};
 use rtci::peer_connection::message::RTCMessage;
@@ -93,6 +94,7 @@ impl DataChannelHub {
             .with_setting_engine(
                 SettingEngineBuilder::new()
                     .dtls(|s| s.with_answering_role(RTCDtlsRole::Server))
+                    .mdns(|s| s.with_mode(MulticastDnsMode::Disabled))
                     .ice(|s| {
                         s.with_failed_without_end_of_candidates(true)
                             .with_tcp_candidate_gathering(false)
@@ -190,22 +192,56 @@ impl DataChannelHub {
     }
 
     /// Sends a JSON event text string to a specific DataChannel session.
-    pub fn send_text_to_session(&mut self, now: Instant, session_id: &str, text: &str) {
+    /// Returns `true` if the session had an open chat DataChannel and accepted the message.
+    pub fn send_text_to_session(&mut self, now: Instant, session_id: &str, text: &str) -> bool {
+        let mut sent = false;
         if let Some(peer) = self.peers.get_mut(session_id)
             && let Some(dc_id) = peer.chat_dc
             && let Some(mut dc) = peer.pc.data_channel(dc_id)
         {
-            let _ = dc.send_text(now, text.to_owned());
+            sent = dc.send_text(now, text.to_owned()).is_ok();
         }
         self.drain_peer(now, session_id);
+        sent
+    }
+
+    /// Sends a JSON event text string exclusively to DataChannel sessions owned by `user_id`.
+    pub fn send_text_to_user(&mut self, now: Instant, user_id: &str, text: &str) -> usize {
+        let ids: Vec<String> = self
+            .peers
+            .iter()
+            .filter_map(|(id, p)| (p.user_id == user_id).then_some(id.clone()))
+            .collect();
+        let mut sent = 0;
+        for id in ids {
+            if self.send_text_to_session(now, &id, text) {
+                sent += 1;
+            }
+        }
+        sent
     }
 
     /// Broadcasts a JSON event text string to every open `chat` DataChannel peer.
     pub fn broadcast_text(&mut self, now: Instant, text: &str) {
         let ids: Vec<String> = self.peers.keys().cloned().collect();
         for id in ids {
-            self.send_text_to_session(now, &id, text);
+            let _ = self.send_text_to_session(now, &id, text);
         }
+    }
+
+    /// Closes and removes a DataChannel session, unregistering all of its ICE ufrags and
+    /// learned remote addresses from [`UfragMux`] so disconnected peers never leak memory.
+    pub fn remove_peer(&mut self, session_id: &str) -> bool {
+        let Some(mut peer) = self.peers.remove(session_id) else {
+            return false;
+        };
+        let _ = peer.pc.close();
+        while let Some(out) = peer.pc.poll_write() {
+            self.outbox
+                .push_back((out.transport.peer_addr, out.message));
+        }
+        self.mux.unregister(&session_id.to_owned());
+        true
     }
 
     /// Pops the next outbound UDP datagram queued for transmission.
@@ -278,7 +314,75 @@ impl DataChannelHub {
             }
         }
         if remove_peer {
-            self.peers.remove(session_id);
+            self.remove_peer(session_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rtci::stun::attributes::ATTR_USERNAME;
+    use rtci::stun::message::{BINDING_REQUEST, Message};
+
+    fn make_offer_sdp(now: Instant) -> String {
+        let mut pc = RTCPeerConnectionBuilder::new().build(now).expect("pc");
+        pc.create_data_channel("chat", None).expect("dc");
+        let offer = pc.create_offer(None).expect("offer");
+        pc.set_local_description(now, offer).expect("set local");
+        pc.local_description().expect("local desc").sdp
+    }
+
+    fn stun_binding_with_ufrag(local_ufrag: &str) -> Vec<u8> {
+        let mut msg = Message::new();
+        msg.typ = BINDING_REQUEST;
+        msg.add(ATTR_USERNAME, format!("{local_ufrag}:remote").as_bytes());
+        msg.encode();
+        msg.raw
+    }
+
+    #[test]
+    fn disconnect_unregisters_ufrag_mux_and_disables_mdns() {
+        let now = Instant::now();
+        let local: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+        let remote: SocketAddr = "127.0.0.1:51234".parse().unwrap();
+        let mut hub = DataChannelHub::new(local);
+
+        let offer = make_offer_sdp(now);
+        let (session_id, _answer) = hub
+            .accept_offer(now, "alice".to_owned(), &offer)
+            .expect("accept offer");
+        assert_eq!(hub.peer_count(), 1);
+
+        let peer = hub.peers.get(&session_id).expect("peer stored");
+        let ufrags: Vec<String> = peer.pc.ice_username_fragments();
+        assert!(!ufrags.is_empty());
+
+        // STUN binding request carrying the session's local ufrag routes to this session
+        let stun_pkt = stun_binding_with_ufrag(&ufrags[0]);
+        assert_eq!(
+            hub.mux.route(remote, &stun_pkt),
+            Some(session_id.clone()),
+            "ufrag should route before disconnect"
+        );
+        // Subsequent non-STUN datagram from the learned remote addr also routes
+        assert_eq!(
+            hub.mux.route(remote, &[0x16, 0xFE, 0xFD]),
+            Some(session_id.clone())
+        );
+
+        // Removing the peer must unregister BOTH the ufrag and learned remote address
+        assert!(hub.remove_peer(&session_id));
+        assert_eq!(hub.peer_count(), 0);
+        assert_eq!(
+            hub.mux.route(remote, &stun_pkt),
+            None,
+            "UfragMux must not retain ufrag after peer disconnect"
+        );
+        assert_eq!(
+            hub.mux.route(remote, &[0x16, 0xFE, 0xFD]),
+            None,
+            "UfragMux must not retain remote addr after peer disconnect"
+        );
     }
 }
